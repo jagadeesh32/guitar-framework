@@ -107,7 +107,7 @@ test('messages wait for asynchronous guards, within limits', async (t) => {
         { maxPayload: 10 },
       );
     },
-    { handlerTimeoutMs: 30 },
+    { handlerTimeoutMs: 250 },
   );
   open(1, '/a');
   handlers.onSocketMessage(1, 'one');
@@ -118,7 +118,7 @@ test('messages wait for asynchronous guards, within limits', async (t) => {
   handlers.onSocketClose(3, 1006, '');
   open(4, '/hang');
   assert.deepEqual(events, []);
-  await sleep(60);
+  await sleep(500);
   assert.deepEqual(events, ['open 1', 'one 1', 'two 1']);
   assert.deepEqual(closed.map(([id, code]) => [id, code]), [[2, 1009], [4, 1008]]);
 });

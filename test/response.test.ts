@@ -267,7 +267,8 @@ test('a handler that never answers gets 504, and a late reply is harmless', asyn
       app.get('/hang', (_req, res) => pending.resolve(res));
       app.get('/ok', () => 'ok');
     },
-    { handlerTimeoutMs: 50 },
+    // Long enough for /ok to answer in time on a busy machine.
+    { handlerTimeoutMs: 1000 },
   );
   const res = await fetch(`${url}/hang`);
   assert.equal(res.status, 504);

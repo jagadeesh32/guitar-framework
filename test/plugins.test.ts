@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createApp, HttpError, type GuitarApp, type Plugin } from '../lib/index.js';
-import { captureErrors, start } from './helpers.js';
+import { captureErrors, deferred, start } from './helpers.js';
 
 declare module '../lib/index.js' {
   interface RequestDecorations {
@@ -162,9 +162,11 @@ test('hooks see every request that reaches JavaScript', async (t) => {
 test('onClose hooks run once, last first, after the last request', async (t) => {
   captureErrors(t);
   const order: string[] = [];
+  const started = deferred();
   const app = createApp({ handleSignals: false });
   app
     .get('/slow', async () => {
+      started.resolve();
       await sleep(30);
       order.push('request');
       return 'x';
@@ -176,7 +178,7 @@ test('onClose hooks run once, last first, after the last request', async (t) => 
     });
   const { port } = await app.listen(0, '127.0.0.1');
   const response = fetch(`http://127.0.0.1:${port}/slow`);
-  await sleep(10);
+  await started.promise;
   await Promise.all([app.close(), app.close()]);
   assert.equal(await (await response).text(), 'x');
   assert.deepEqual(order, ['request', 'second', 'first']);

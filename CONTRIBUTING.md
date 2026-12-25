@@ -124,6 +124,11 @@ package.json          scripts and napi configuration
 
 A package needs the binaries of all platforms, so it is built by the [CI workflow](.github/workflows/ci.yml) rather than on one machine.
 
-1. Update the version in `package.json` and `CHANGELOG.md`, and push a tag such as `v0.2.0`.
-2. When the workflow has passed, download its `npm-package` artifact and unpack it.
-3. Run `npm publish guitar-framework-<version>.tgz`.
+Work happens on `main`. Every push to `release` is built and tested on all platforms and then published to npm, if its version is new.
+
+1. On `main`, describe the release in `CHANGELOG.md` and commit it.
+2. Run `npm version patch` (or `minor`), which updates `package.json` and creates a commit and a tag.
+3. Run `git push --follow-tags`, and wait for the workflow to pass.
+4. Run `git push origin main:release`.
+
+Publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers), so no token is stored. If the version is already on npm, the workflow shows a warning and publishes nothing. A version such as `1.0.0-beta.1` is published under the `next` tag.

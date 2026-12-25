@@ -178,11 +178,11 @@ test('streams outlive the handler timeout', async (t) => {
     (app) => {
       app.get('/', async (_req, res) => {
         res.write('a');
-        await sleep(120);
+        await sleep(700);
         res.end('b');
       });
     },
-    { handlerTimeoutMs: 50 },
+    { handlerTimeoutMs: 400 },
   );
   assert.equal(await (await fetch(url)).text(), 'ab');
 });

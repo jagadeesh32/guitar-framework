@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches: [main, release]
   pull_request:
   workflow_dispatch:
 
@@ -103,3 +102,32 @@ jobs:
           name: npm-package
           path: guitar-framework-*.tgz
           if-no-files-found: error
+
+  # Runs for the release branch only. npm trusts this workflow file, so there is no token to store.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+      - name: Publish the tested package
+        run: |
+          file=$(ls guitar-framework-*.tgz)
+          version=$(tar -xzOf "$file" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+          if npm view "guitar-framework@$version" version 2>/dev/null | grep -q .; then
+            echo "::warning::Version $version is already on npm. Raise the version to publish this change."
+            exit 0
+          fi
+          case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish "./$file" --access public --tag "$tag"
