@@ -25,6 +25,7 @@ They listen on `127.0.0.1:3000` (`https.ts` on 3443). Set `PORT` to change that,
 | [hello-world.js](hello-world.js) | The smallest app, CommonJS | `node examples/hello-world.js` | `curl localhost:3000/hello/Ada` |
 | [hello-world-esm.mjs](hello-world-esm.mjs) | The same with ES modules | `node examples/hello-world-esm.mjs` | `curl localhost:3000/hello/Ada` |
 | [server.ts](server.ts) | A tour: CORS, rate limit and static files in Rust, typed parameters, async handlers, `sendFile` | `npx tsx examples/server.ts` | `curl 'localhost:3000/users/42?tag=a&tag=b'` |
+| [guitars.ts](guitars.ts) | A browser page and the JSON API behind it | `npx tsx examples/guitars.ts` | open `http://localhost:3000`, or `curl localhost:3000/api/guitars` |
 | [rest-api.ts](rest-api.ts) | JSON API with a router, bearer token, validation and signed cookies | `API_TOKEN=my-local-token npx tsx examples/rest-api.ts` | `curl -H 'Authorization: Bearer my-local-token' -H 'Content-Type: application/json' -d '{"title":"Buy milk"}' localhost:3000/api/notes` |
 | [auth.ts](auth.ts) | Login and logout: scrypt, signed session cookie, CSRF protection, protected router | `DEMO_PASSWORD='correct horse battery' npx tsx examples/auth.ts` | [see below](#auth) |
 | [validation.ts](validation.ts) | Body, query and response schemas, and where zod fits | `npx tsx examples/validation.ts` | `curl -H 'Content-Type: application/json' -d '{"name":"","price":-1}' localhost:3000/products` |

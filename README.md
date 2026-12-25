@@ -35,79 +35,213 @@ import { createApp } from 'guitar-framework'
 
 const app = createApp()
 
-app.get('/users/:id', async (req, res) => {
-  res.json({ id: req.params.id, page: req.query.page })
-})
-
-app.post('/echo', (req) => req.body)
+app.get('/', () => 'Hello, world!')
+app.get('/hello/:name', (req) => ({ hello: req.params.name }))
 
 const { port } = await app.listen(3000)
 console.log(`Listening on http://localhost:${port}`)
 ```
 
-```sh
-node server.mjs
-curl 'http://localhost:3000/users/42?page=1'
+Start it with `node server.mjs`, then try it:
+
+```console
+$ curl localhost:3000/hello/Ada
+{"hello":"Ada"}
 ```
 
-TypeScript types are included, and path parameters are typed from the route. [Getting started](https://github.com/jagadeesh32/guitar-framework/blob/main/docs/getting-started.md) has more.
+Return a value and it is sent: strings as text, objects as JSON. TypeScript types are included, and path parameters are typed from the route. [Getting started](https://github.com/jagadeesh32/guitar-framework/blob/main/docs/getting-started.md) has more.
 
-## Features
+## Examples
 
-**Middleware, routers and errors.** Async handlers need no wrapper: throw, and the client gets a proper error response.
+Each one is a complete program. Save it as `server.mjs` and run `node server.mjs`.
 
-```ts
+[JSON API](#json-api) · [Validation](#validation) · [WebSocket chat](#websocket-chat) · [Live updates](#live-updates) · [File upload](#file-upload) · [Rust-powered features](#rust-powered-features)
+
+### JSON API
+
+Routers group routes, and middleware protects them. Handlers can be async without a wrapper: throw, and the client gets a proper error response.
+
+```js
 import { bearerAuth, createApp, createRouter, HttpError, logger } from 'guitar-framework'
+
+const guitars = new Map([
+  ['1', { id: '1', name: 'Classical', strings: 6 }],
+  ['2', { id: '2', name: 'Bass', strings: 4 }],
+])
+
+const api = createRouter()
+api.use(bearerAuth({ token: process.env.API_TOKEN ?? 'dev-token' }))
+
+api.get('/guitars', () => [...guitars.values()])
+
+api.get('/guitars/:id', async (req) => {
+  const guitar = guitars.get(req.params.id)
+  if (!guitar) throw new HttpError(404, 'No such guitar')
+  return guitar
+})
 
 const app = createApp()
 app.use(logger())
-
-const api = createRouter()
-api.use(bearerAuth({ token: 'replace-me' }))
-api.get('/users/:id', async (req) => {
-  const user = await findUser(req.params.id)
-  if (!user) throw new HttpError(404, 'No such user')
-  return user
-})
 app.use('/api', api)
+
+await app.listen(3000)
 ```
 
-**Validation** with zod, valibot, arktype or any other [Standard Schema](https://standardschema.dev) library. The handler gets typed values.
+```console
+$ curl -H 'Authorization: Bearer dev-token' localhost:3000/api/guitars/2
+{"id":"2","name":"Bass","strings":4}
 
-```ts
+$ curl -H 'Authorization: Bearer dev-token' localhost:3000/api/guitars/9
+{"error":"No such guitar"}
+```
+
+### Validation
+
+Put a schema between the path and the handler. This uses zod (`npm install zod`); valibot, arktype and any other [Standard Schema](https://standardschema.dev) library work too. In TypeScript, `req.body` gets its type from the schema.
+
+```js
+import { createApp } from 'guitar-framework'
 import { z } from 'zod'
 
-app.post('/users', { body: z.object({ name: z.string() }) }, (req) => ({ hello: req.body.name }))
+const Guitar = z.object({
+  name: z.string().min(1),
+  strings: z.number().int().min(1).max(18).default(6),
+})
+
+const app = createApp()
+
+app.post('/guitars', { body: Guitar }, (req, res) => {
+  res.status(201).json(req.body)
+})
+
+await app.listen(3000)
 ```
 
-**Native features**, handled in Rust.
+```console
+$ curl -H 'Content-Type: application/json' -d '{"name":"Classical"}' localhost:3000/guitars
+{"name":"Classical","strings":6}
 
-```ts
+$ curl -H 'Content-Type: application/json' -d '{"name":"Bass","strings":"four"}' localhost:3000/guitars
+{"error":"Validation failed","issues":[{"in":"body","path":["strings"],"message":"Invalid input: expected number, received string"}]}
+```
+
+### WebSocket chat
+
+Everyone in the same room sees every message.
+
+```js
+import { createApp } from 'guitar-framework'
+
+const app = createApp()
+const sockets = new Set()
+
+app.ws('/rooms/:room', {
+  open: (socket) => {
+    sockets.add(socket)
+    socket.json({ welcome: socket.req.params.room })
+  },
+  message: (socket, text) => {
+    const { room } = socket.req.params
+    for (const other of sockets) {
+      if (other.req.params.room === room) other.json({ room, text: String(text) })
+    }
+  },
+  close: (socket) => {
+    sockets.delete(socket)
+  },
+})
+
+await app.listen(3000)
+```
+
+Connect from another JavaScript program, here with Node.js 22 or newer, or Bun:
+
+```js
+const socket = new WebSocket('ws://localhost:3000/rooms/jazz')
+socket.onopen = () => socket.send('Hello!')
+socket.onmessage = (event) => console.log(event.data)
+// {"welcome":"jazz"}
+// {"room":"jazz","text":"Hello!"}
+```
+
+### Live updates
+
+Server-sent events push data to a page, and the browser reconnects by itself. Open `http://localhost:3000` to watch the clock tick.
+
+```js
+import { createApp } from 'guitar-framework'
+
+const app = createApp()
+
+app.get('/', (req, res) => {
+  res.html(`<!doctype html>
+    <h1 id="clock">Connecting</h1>
+    <script>
+      new EventSource('/clock').onmessage = (event) => {
+        document.getElementById('clock').textContent = JSON.parse(event.data).time
+      }
+    </script>`)
+})
+
+app.get('/clock', (req, res) => {
+  const events = res.sse()
+  const timer = setInterval(() => {
+    events.send({ data: { time: new Date().toLocaleTimeString() } })
+  }, 1000)
+  events.onClose(() => clearInterval(timer))
+})
+
+await app.listen(3000)
+```
+
+### File upload
+
+Uploads use the standard `FormData` and `File` types. Bodies over the limit are refused before your code runs.
+
+```js
+import { createApp, HttpError } from 'guitar-framework'
+
+const app = createApp({ bodyLimit: 5 * 1024 * 1024 })
+
+app.post('/upload', async (req) => {
+  const file = (await req.formData()).get('file')
+  if (!(file instanceof File)) throw new HttpError(400, 'Choose a file')
+  return { name: file.name, bytes: file.size }
+})
+
+await app.listen(3000)
+```
+
+```console
+$ echo 'E A D G B E' > tuning.txt
+$ curl -F file=@tuning.txt localhost:3000/upload
+{"name":"tuning.txt","bytes":12}
+```
+
+### Rust-powered features
+
+These run in Rust. Requests they answer by themselves never reach JavaScript. This example needs a `public` directory next to it.
+
+```js
+import { createApp } from 'guitar-framework'
+
+const app = createApp()
+
 app
   .useCors({ origin: 'https://example.com' })
   .rateLimit({ max: 100, windowMs: 60_000 })
   .serveStatic('/public', './public', { public: true })
   .useCompression()
   .useSecurityHeaders()
+
+app.get('/', () => ({ fast: true }))
+
+await app.listen(3000)
 ```
 
 Static files do not pass through your middleware. [Read why that matters](https://github.com/jagadeesh32/guitar-framework/blob/main/docs/security.md#static-files-do-not-pass-through-middleware) before you serve private files.
 
-**WebSockets, server-sent events and streams.**
-
-```ts
-app.ws('/echo', {
-  message: (socket, data) => {
-    socket.send(data)
-  },
-})
-
-app.get('/events', (req, res) => {
-  const events = res.sse()
-  const timer = setInterval(() => events.send({ data: { now: Date.now() } }), 1000)
-  events.onClose(() => clearInterval(timer))
-})
-```
+There are more programs in [examples](https://github.com/jagadeesh32/guitar-framework/tree/main/examples), including login, HTTPS, plugins and testing.
 
 **Also included:** plugins and hooks, signed cookies, file uploads and downloads, bearer and basic authentication, CSRF protection, request ids, HTTPS with HTTP/2, and graceful shutdown. There are no runtime dependencies.
 
@@ -129,7 +263,7 @@ app.get('/events', (req, res) => {
 | [Coming from Express](https://github.com/jagadeesh32/guitar-framework/blob/main/docs/migrating-from-express.md) | Replacements and differences |
 | [API reference](https://github.com/jagadeesh32/guitar-framework/blob/main/docs/api-reference.md) | Every export and option |
 
-There are runnable programs in [examples](https://github.com/jagadeesh32/guitar-framework/tree/main/examples), and a [changelog](https://github.com/jagadeesh32/guitar-framework/blob/main/CHANGELOG.md).
+What changed in each version is in the [changelog](https://github.com/jagadeesh32/guitar-framework/blob/main/CHANGELOG.md).
 
 ## Benchmark
 
