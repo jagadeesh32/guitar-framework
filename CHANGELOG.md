@@ -2,6 +2,13 @@
 
 Until 1.0, a minor version (0.x) may contain breaking changes. They are listed here.
 
+## 0.2.1
+
+- README: npm version, build status and license badges, and the install command for Bun
+- Releases are published from GitHub Actions with npm trusted publishing
+
+The framework itself is unchanged.
+
 ## 0.2.0
 
 First public release.

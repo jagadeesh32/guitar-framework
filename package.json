@@ -1,6 +1,6 @@
 {
   "name": "guitar-framework",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Express-style web framework for Node.js and Bun with networking, routing and native middleware in Rust",
   "keywords": [
     "web",

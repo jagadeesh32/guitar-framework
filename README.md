@@ -4,6 +4,10 @@
 
 # Guitar Framework
 
+[![npm version](https://img.shields.io/npm/v/guitar-framework)](https://www.npmjs.com/package/guitar-framework)
+[![CI](https://github.com/jagadeesh32/guitar-framework/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jagadeesh32/guitar-framework/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/npm/l/guitar-framework)](https://github.com/jagadeesh32/guitar-framework/blob/main/LICENSE)
+
 An Express-style web framework for Node.js and Bun, with its networking core in Rust. Rust handles HTTP, routing, CORS, rate limiting, static files, compression, TLS and WebSocket connections. Your handlers and middleware stay in JavaScript or TypeScript.
 
 > **Before 1.0.** The API can still change between minor versions, and the framework has not seen much production use. Read the [limitations](#limitations) first.
@@ -11,7 +15,7 @@ An Express-style web framework for Node.js and Bun, with its networking core in 
 ## Install
 
 ```sh
-npm install guitar-framework
+npm install guitar-framework    # or: bun add guitar-framework
 ```
 
 It needs Node.js 20 or newer, or Bun. Prebuilt binaries are included, so you do not need Rust:
