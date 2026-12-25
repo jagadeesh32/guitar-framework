@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build output (npm run build)
+/target/
+/dist/
+/index.js
+/index.d.ts
+*.node
+*.tsbuildinfo
+
+# Benchmark output
+/results*.json
+
+# Logs
+*.log
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Packed npm tarballs
+*.tgz
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

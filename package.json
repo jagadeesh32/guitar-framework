@@ -1,0 +1,48 @@
+{
+  "name": "guitar-framework",
+  "version": "0.1.0",
+  "description": "Express-inspired web framework for Node.js and Bun with a Rust networking and routing core",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "index.js",
+    "index.d.ts",
+    "*.node"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "napi": {
+    "binaryName": "guitar-framework",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "npm run build:native && npm run build:ts",
+    "build:native": "napi build --platform --release",
+    "build:debug": "napi build --platform && npm run build:ts",
+    "build:ts": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "test": "node --import tsx --test \"test/*.test.ts\"",
+    "test:rust": "cargo test",
+    "example": "tsx examples/server.ts",
+    "example:bun": "bun examples/server.ts",
+    "bench": "node benchmark/bench.js"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.13.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.5",
+    "autocannon": "^8.0.0",
+    "express": "^5.3.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}
