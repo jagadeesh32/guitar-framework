@@ -460,6 +460,22 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// Windows accepts a write of any size at once while its send buffer has room, so a large response
+/// would look sent although the client reads nothing. Smaller writes fill the buffer and then wait.
+const MAX_WRITE: Option<usize> = if cfg!(windows) { Some(64 * 1024) } else { None };
+
+/// The part of `bufs` to write on its own if together they are larger than `max`.
+fn oversized<'a>(bufs: &'a [io::IoSlice<'_>], max: usize) -> Option<&'a [u8]> {
+    let total = bufs
+        .iter()
+        .fold(0, |total: usize, buf| total.saturating_add(buf.len()));
+    if total <= max {
+        return None;
+    }
+    let first = bufs.iter().find(|buf| !buf.is_empty())?;
+    Some(&first[..first.len().min(max)])
+}
+
 /// Reports traffic on a TCP stream to its [`Connection`]. It sits below TLS, whose own buffers
 /// would hide that a client has stopped reading.
 struct Observed {
@@ -490,6 +506,7 @@ impl AsyncWrite for Observed {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        let buf = MAX_WRITE.and_then(|max| buf.get(..max)).unwrap_or(buf);
         let result = Pin::new(&mut this.stream).poll_write(cx, buf);
         this.connection.wrote(result.is_ready());
         result
@@ -500,6 +517,9 @@ impl AsyncWrite for Observed {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if let Some(part) = MAX_WRITE.and_then(|max| oversized(bufs, max)) {
+            return self.poll_write(cx, part);
+        }
         let this = self.get_mut();
         let result = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
         this.connection.wrote(result.is_ready());
@@ -1530,6 +1550,16 @@ mod tests {
             }
         }
         assert_eq!(&status, b"HTTP/1.1 408");
+    }
+
+    #[test]
+    fn large_writes_are_split() {
+        let bufs = [b"".as_slice(), b"head", b"body"].map(io::IoSlice::new);
+        assert_eq!(oversized(&bufs, usize::MAX), None);
+        assert_eq!(oversized(&bufs, 8), None);
+        assert_eq!(oversized(&bufs, 7), Some(b"head".as_slice()));
+        assert_eq!(oversized(&bufs, 3), Some(b"hea".as_slice()));
+        assert_eq!(oversized(&[], 0), None);
     }
 
     #[test]
