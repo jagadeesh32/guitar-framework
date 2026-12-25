@@ -6,7 +6,7 @@ import net from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { NativeServer } from '../index.js';
 import { Bridge, type BridgeHandlers, type BridgeOptions } from '../lib/native.js';
-import { eventually } from './helpers.js';
+import { deferred, eventually } from './helpers.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -246,10 +246,21 @@ test('a record that cannot be decoded affects no other one', async (t) => {
   await eventually(() => warnings.length === 2, 'two warnings');
 });
 
-test('constant traffic does not starve timers', async (t) => {
+test('constant traffic does not starve timers', { timeout: 60_000 }, async (t) => {
+  // Counts messages rather than time, so that the speed of the machine does not matter.
+  const enough = deferred();
+  let handled = 0;
+  let sinceTimer = 0;
+  let longest = 0;
   const { bridge, port } = await listen(t, {}, (b) => b.addWebSocket('/', 1), {
-    onSocketMessage: () => block(2),
+    onSocketMessage: () => {
+      block(0.5);
+      longest = Math.max(longest, ++sinceTimer);
+      if (++handled === 1_500) enough.resolve();
+    },
   });
+  const timer = setInterval(() => (sinceTimer = 0), 5);
+  t.after(() => clearInterval(timer));
   client(
     t,
     port,
@@ -258,15 +269,9 @@ test('constant traffic does not starve timers', async (t) => {
     socket.onopen = () => setInterval(() => { while (socket.bufferedAmount < 2e7) socket.send(data); }, 5);
     `,
   );
-  let longest = 0;
-  let last = performance.now();
-  const timer = setInterval(() => {
-    longest = Math.max(longest, performance.now() - last);
-    last = performance.now();
-  }, 5);
-  await sleep(1_500);
-  clearInterval(timer);
-  assert.ok(longest < 700, `a timer was ${longest.toFixed()} ms late`);
+  await enough.promise;
+  // One turn handles at most 8 batches of 64. A few more fit in before the timer is due.
+  assert.ok(longest <= 600, `${longest} messages were handled before a timer ran`);
   await bridge.close(0);
 });
 

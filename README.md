@@ -18,7 +18,7 @@ It needs Node.js 20 or newer, or Bun. Prebuilt binaries are included, so you do 
 
 | macOS | Linux with glibc | Windows |
 | --- | --- | --- |
-| arm64, x64 | x64, arm64 | x64 |
+| arm64 (Apple silicon) | x64, arm64 | x64 |
 
 Alpine Linux (musl) is not supported.
 

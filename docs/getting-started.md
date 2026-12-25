@@ -9,7 +9,7 @@
 
 | System | Processors |
 | --- | --- |
-| macOS | Apple silicon (arm64), Intel (x64) |
+| macOS | Apple silicon (arm64) |
 | Linux with glibc | x64, arm64 |
 | Windows | x64 |
 

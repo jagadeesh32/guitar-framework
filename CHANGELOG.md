@@ -13,4 +13,4 @@ First public release.
 - Plugins, decorations and hooks
 - Signed cookies, bearer and basic authentication, CSRF protection, request ids and logging
 - Graceful shutdown
-- Prebuilt binaries for macOS (arm64, x64), Linux with glibc (x64, arm64) and Windows (x64)
+- Prebuilt binaries for macOS (arm64), Linux with glibc (x64, arm64) and Windows (x64)
