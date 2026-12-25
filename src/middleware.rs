@@ -208,17 +208,12 @@ impl RateLimiter {
 
     /// The address a request is counted against.
     pub fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-        // The right-most entry is the one our own proxy appended; anything to its left is client-supplied.
-        let forwarded = self
-            .trust_proxy
-            .then(|| headers.get_all("x-forwarded-for").iter().next_back())
-            .flatten()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| parse_ip(value.rsplit(',').next()?.trim()));
+        let forwarded = self.trust_proxy.then(|| forwarded_ip(headers)).flatten();
         forwarded.unwrap_or(peer).to_canonical()
     }
 
     pub fn check(&self, ip: IpAddr, now: Instant) -> Decision {
+        let ip = network(ip);
         let index = self.hasher.hash_one(ip) as usize % SHARDS;
         let mut shard = self.shards[index]
             .lock()
@@ -269,6 +264,31 @@ impl RateLimiter {
             reset_secs: (left.as_millis().div_ceil(1000) as u64).max(1),
         }
     }
+}
+
+/// What counts as one client. A single IPv6 subscriber usually controls a whole /64.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
+    }
+}
+
+/// The client address our own proxy reports.
+pub fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    // The right-most entry is the one our own proxy appended; anything to its left is client-supplied.
+    let value = last_forwarded(headers, "x-forwarded-for")?;
+    parse_ip(value).map(|ip| ip.to_canonical())
+}
+
+/// Whether our own proxy reports that the client used TLS.
+pub fn forwarded_https(headers: &HeaderMap) -> bool {
+    last_forwarded(headers, "x-forwarded-proto").is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+fn last_forwarded<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    let value = headers.get_all(name).iter().next_back()?.to_str().ok()?;
+    value.rsplit(',').next().map(str::trim)
 }
 
 fn parse_ip(value: &str) -> Option<IpAddr> {
@@ -406,6 +426,17 @@ mod tests {
     }
 
     #[test]
+    fn limiter_counts_ipv6_networks() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(10), false);
+        let now = Instant::now();
+        assert!(limiter.check(ip("2001:db8:1:1::1"), now).allowed);
+        assert!(!limiter.check(ip("2001:db8:1:1:ffff::2"), now).allowed);
+        assert!(limiter.check(ip("2001:db8:1:2::1"), now).allowed);
+        assert!(limiter.check(ip("10.0.0.1"), now).allowed);
+        assert!(limiter.check(ip("10.0.0.2"), now).allowed);
+    }
+
+    #[test]
     fn limiter_memory_is_bounded() {
         let entries = |l: &RateLimiter| -> usize {
             l.shards
@@ -425,6 +456,22 @@ mod tests {
             limiter.check(IpAddr::V4(i.into()), start + Duration::from_secs(4));
         }
         assert!(entries(&limiter) <= 8 * SHARDS);
+    }
+
+    #[test]
+    fn forwarded_proto() {
+        for (value, expected) in [
+            ("https", true),
+            ("HTTPS", true),
+            ("http", false),
+            ("https, http", false),
+            ("http, https", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-proto", HeaderValue::from_static(value));
+            assert_eq!(forwarded_https(&headers), expected, "{value}");
+        }
+        assert!(!forwarded_https(&HeaderMap::new()));
     }
 
     #[test]

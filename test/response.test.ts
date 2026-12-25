@@ -150,7 +150,7 @@ test('4xx errors expose their message', async (t) => {
         throw new HttpError(418, 'short and stout');
       })
       .get('/plain', async () => {
-        throw Object.assign(new Error('not yours'), { status: 403 });
+        throw Object.assign(new Error('not yours'), { status: 403, expose: true });
       })
       .get('/default', () => {
         throw new HttpError(409);

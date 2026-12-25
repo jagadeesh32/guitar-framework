@@ -1,0 +1,20 @@
+{
+  "name": "guitar-framework-benchmark",
+  "private": true,
+  "description": "Competing frameworks, kept apart so the main install stays small",
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "@koa/router": "^16.0.0",
+    "@nestjs/common": "^12.7.6",
+    "@nestjs/core": "^12.7.6",
+    "@nestjs/platform-express": "^12.7.6",
+    "elysia": "^1.4.34",
+    "fastify": "^5.12.10",
+    "hono": "^5.0.5",
+    "hyper-express": "^7.0.2",
+    "koa": "^3.3.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "uWebSockets.js": "https://github.com/uNetworking/uWebSockets.js/archive/refs/tags/v20.72.0.tar.gz"
+  }
+}

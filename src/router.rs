@@ -9,6 +9,8 @@ use hyper::Method;
 #[derive(Default)]
 pub struct Router {
     methods: Vec<(Method, matchit::Router<u32>)>,
+    /// `/a/` also matches the route `/a`, and the reverse. Exact matches win.
+    pub ignore_trailing_slash: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +28,13 @@ pub enum Lookup<'r, 'p> {
 }
 
 impl Router {
+    pub fn new(ignore_trailing_slash: bool) -> Self {
+        Self {
+            methods: Vec::new(),
+            ignore_trailing_slash,
+        }
+    }
+
     pub fn add(&mut self, method: &str, pattern: &str, handler_id: u32) -> Result<(), String> {
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| format!("invalid HTTP method {method:?}"))?;
@@ -43,7 +52,39 @@ impl Router {
             .map_err(|e| format!("cannot add route {method} {pattern}: {e}"))
     }
 
-    pub fn find<'r, 'p>(&'r self, method: &Method, path: &'p str) -> Lookup<'r, 'p> {
+    /// `other_path` is storage for the path with its trailing slash toggled.
+    pub fn find<'r, 'p>(
+        &'r self,
+        method: &Method,
+        path: &'p str,
+        other_path: &'p mut String,
+    ) -> Lookup<'r, 'p> {
+        let exact = self.find_exact(method, path);
+        if !self.ignore_trailing_slash
+            || path.len() < 2
+            || path.ends_with("//")
+            || matches!(exact, Lookup::Found { .. } | Lookup::BadParam)
+        {
+            return exact;
+        }
+        other_path.push_str(path.strip_suffix('/').unwrap_or(path));
+        if !path.ends_with('/') {
+            other_path.push('/');
+        }
+        match self.find_exact(method, other_path) {
+            Lookup::NotFound => exact,
+            // Both spellings exist, but neither for this method.
+            Lookup::MethodNotAllowed { allow } => match exact {
+                Lookup::MethodNotAllowed { allow: more } => Lookup::MethodNotAllowed {
+                    allow: merge_allow(&allow, &more),
+                },
+                _ => Lookup::MethodNotAllowed { allow },
+            },
+            found => found,
+        }
+    }
+
+    fn find_exact<'r, 'p>(&'r self, method: &Method, path: &'p str) -> Lookup<'r, 'p> {
         let matched = self.find_in(method, path).or_else(|| {
             (*method == Method::HEAD)
                 .then(|| self.find_in(&Method::GET, path))
@@ -93,6 +134,13 @@ impl Router {
             allow: allow.join(", "),
         }
     }
+}
+
+fn merge_allow(a: &str, b: &str) -> String {
+    let mut methods: Vec<&str> = a.split(", ").chain(b.split(", ")).collect();
+    methods.sort_unstable();
+    methods.dedup();
+    methods.join(", ")
 }
 
 /// Converts `/users/:id` and `/files/*path` to matchit's `{id}` / `{*path}`.
@@ -214,7 +262,7 @@ mod tests {
     use super::*;
 
     fn found(router: &Router, method: Method, path: &str) -> (u32, Vec<(String, String)>) {
-        match router.find(&method, path) {
+        match router.find(&method, path, &mut String::new()) {
             Lookup::Found { handler_id, params } => (
                 handler_id,
                 params
@@ -281,8 +329,14 @@ mod tests {
             (3, pair("path", "a/b.txt"))
         );
         assert_eq!(found(&router, Method::GET, "/lit/{x}").0, 4);
-        assert_eq!(router.find(&Method::GET, "/users/%zz"), Lookup::BadParam);
-        assert_eq!(router.find(&Method::GET, "/users/%FF"), Lookup::BadParam);
+        assert_eq!(
+            router.find(&Method::GET, "/users/%zz", &mut String::new()),
+            Lookup::BadParam
+        );
+        assert_eq!(
+            router.find(&Method::GET, "/users/%FF", &mut String::new()),
+            Lookup::BadParam
+        );
     }
 
     #[test]
@@ -292,13 +346,56 @@ mod tests {
         router.add("POST", "/a", 2).unwrap();
         assert_eq!(found(&router, Method::HEAD, "/a").0, 1);
         assert_eq!(
-            router.find(&Method::DELETE, "/a"),
+            router.find(&Method::DELETE, "/a", &mut String::new()),
             Lookup::MethodNotAllowed {
                 allow: "GET, HEAD, POST".into()
             }
         );
-        assert_eq!(router.find(&Method::GET, "/b"), Lookup::NotFound);
-        assert_eq!(router.find(&Method::GET, "*"), Lookup::NotFound);
+        assert_eq!(
+            router.find(&Method::GET, "/b", &mut String::new()),
+            Lookup::NotFound
+        );
+        assert_eq!(
+            router.find(&Method::GET, "*", &mut String::new()),
+            Lookup::NotFound
+        );
+    }
+
+    #[test]
+    fn trailing_slashes_can_be_ignored() {
+        let mut router = Router::default();
+        router.add("GET", "/a", 1).unwrap();
+        router.add("POST", "/a/", 2).unwrap();
+        router.add("GET", "/users/:id", 3).unwrap();
+        router.add("GET", "/both", 4).unwrap();
+        router.add("GET", "/both/", 5).unwrap();
+        router.add("GET", "/", 6).unwrap();
+        let missing = Lookup::NotFound;
+        assert_eq!(
+            router.find(&Method::GET, "/users/x/", &mut String::new()),
+            missing
+        );
+        router.ignore_trailing_slash = true;
+        assert_eq!(found(&router, Method::GET, "/a/").0, 1);
+        assert_eq!(found(&router, Method::POST, "/a").0, 2);
+        let id = vec![("id".to_owned(), "x".to_owned())];
+        assert_eq!(found(&router, Method::GET, "/users/x/"), (3, id));
+        assert_eq!(found(&router, Method::GET, "/both").0, 4);
+        assert_eq!(found(&router, Method::GET, "/both/").0, 5);
+        assert_eq!(found(&router, Method::GET, "/").0, 6);
+        for path in ["/a//", "//", "/none/"] {
+            assert_eq!(
+                router.find(&Method::GET, path, &mut String::new()),
+                missing,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            router.find(&Method::PUT, "/a", &mut String::new()),
+            Lookup::MethodNotAllowed {
+                allow: "GET, HEAD, POST".into()
+            }
+        );
     }
 
     #[test]

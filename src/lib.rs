@@ -3,60 +3,49 @@
 
 #![deny(unsafe_code)]
 
+mod compression;
 mod context;
+mod exchange;
 mod middleware;
 mod router;
+mod security;
 mod server;
 mod static_files;
+mod stream;
+mod tls;
+mod websocket;
 
-use std::sync::atomic::AtomicBool;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::Bytes;
-use napi::bindgen_prelude::{Buffer, BufferSlice, Either, Function, PromiseRaw};
-use napi::threadsafe_function::{ThreadsafeFunctionCallMode, UnknownReturnValue};
-use napi::{Env, Error, Result, Status};
+use napi::bindgen_prelude::{BufferSlice, Either, Function, Object};
+use napi::threadsafe_function::{
+    ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue,
+};
+use napi::{CleanupEnvHook, Env, Error, JsDeferred, JsString, Result, Status};
 use napi_derive::napi;
 use tokio::sync::watch;
 
-use context::Pending;
+use compression::{Compression, CompressionConfig};
+use exchange::{Desk, Hub, Write, RECORD_WORDS};
 use middleware::{Cors, CorsConfig, RateLimiter};
-use server::{AppConfig, Matched, Shared};
+use router::Router;
+use security::{SecurityHeaders, SecurityHeadersConfig, Setting};
+use server::{AppConfig, Shared, Shutdown, SocketRoute};
 use static_files::StaticMount;
+use websocket::{CloseRequest, SocketData, WebSocketConfig, WebSocketRoute};
 
 const DEFAULT_BODY_LIMIT: f64 = 1024.0 * 1024.0;
 const DEFAULT_HANDLER_TIMEOUT_MS: f64 = 30_000.0;
-
-#[napi(object, object_from_js = false)]
-pub struct NativeRequest {
-    /// Token for `respond()`.
-    pub id: i64,
-    pub handler_id: u32,
-    pub method: String,
-    /// Raw path without the query string.
-    pub path: String,
-    pub params_json: Option<String>,
-    pub query_json: Option<String>,
-    pub headers_json: String,
-    pub body: Option<Buffer>,
-}
-
-impl From<Matched> for NativeRequest {
-    fn from(request: Matched) -> Self {
-        Self {
-            // Ids stay below 2^53, so the cast is lossless.
-            id: request.id as i64,
-            handler_id: request.handler_id,
-            method: request.method,
-            path: request.path,
-            params_json: request.params_json,
-            query_json: request.query_json,
-            headers_json: request.headers_json,
-            body: (!request.body.is_empty()).then(|| Buffer::from(Vec::from(request.body))),
-        }
-    }
-}
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS: f64 = 30_000.0;
+/// A year, which keeps arithmetic on instants far from overflowing.
+const MAX_TIMEOUT_MS: f64 = 31_536_000_000.0;
+const MAX_IO_THREADS: f64 = 64.0;
+/// Bodies up to this size are copied into a Buffer, which is cheaper than tracking foreign memory.
+const COPIED_BODY: usize = 16 * 1024;
 
 #[napi(object, object_to_js = false)]
 pub struct CorsOptions {
@@ -72,15 +61,55 @@ pub struct CorsOptions {
 pub struct RateLimitOptions {
     pub max: f64,
     pub window_ms: f64,
+    /// Defaults to the server's own setting.
     pub trust_proxy: Option<bool>,
 }
 
 #[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct CompressionOptions {
+    pub threshold: Option<f64>,
+    pub gzip: Option<bool>,
+    pub brotli: Option<bool>,
+}
+
+/// `false` leaves a header out.
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct SecurityHeadersOptions {
+    pub content_security_policy: Option<Either<String, bool>>,
+    pub hsts: Option<Either<String, bool>>,
+    pub frame_options: Option<Either<String, bool>>,
+    pub referrer_policy: Option<Either<String, bool>>,
+    pub permissions_policy: Option<Either<String, bool>>,
+    pub cross_origin_opener_policy: Option<Either<String, bool>>,
+    pub cross_origin_resource_policy: Option<Either<String, bool>>,
+    pub no_sniff: Option<bool>,
+}
+
+#[napi(object, object_to_js = false)]
+pub struct WebSocketOptions {
+    pub max_payload: Option<f64>,
+    /// 0 disables both pings and the timeout.
+    pub idle_timeout_ms: Option<f64>,
+    pub origins: Option<Vec<String>>,
+}
+
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
 pub struct ServerOptions {
     /// Largest accepted request body in bytes. Default 1 MiB.
     pub body_limit: Option<f64>,
     /// Time a handler has to respond before the client gets a 504. Default 30000; 0 disables it.
     pub handler_timeout_ms: Option<f64>,
+    pub io_threads: Option<f64>,
+    pub max_connections: Option<f64>,
+    pub keep_alive_timeout_ms: Option<f64>,
+    pub trust_proxy: Option<bool>,
+    pub ignore_trailing_slash: Option<bool>,
+    /// PEM certificate chain, leaf first. Needs `tls_key`.
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
 }
 
 fn invalid_arg(message: impl Into<String>) -> Error {
@@ -104,29 +133,50 @@ fn integer(name: &str, value: f64, min: f64, max: f64) -> Result<u64> {
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
+type PortResolver = Box<dyn FnOnce(Env) -> Result<u32>>;
+type StopResolver = fn(Env) -> Result<()>;
+
+/// Completion of a running server, observed by at most one `close` promise.
+#[derive(Default)]
+struct Stopped {
+    done: bool,
+    waiter: Option<JsDeferred<(), StopResolver>>,
+}
+
+struct Running {
+    shutdown: watch::Sender<Option<Shutdown>>,
+    stopped: Mutex<Stopped>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Running {
+    /// The JavaScript environment is being torn down: nothing of it may be used after this returns.
+    fn abort(&self) {
+        self.shutdown.send_replace(Some(Shutdown::Abort));
+        if let Some(thread) = lock(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 enum State {
     /// Still configurable. The config is shared only while a `listen` attempt runs.
     Idle(Arc<AppConfig>),
-    Running {
-        shutdown: watch::Sender<Option<Duration>>,
-        /// Closed once the server has fully stopped.
-        done: watch::Receiver<()>,
-    },
-    Closed {
-        done: watch::Receiver<()>,
-    },
+    Running(Arc<Running>),
+    Closed,
 }
 
-type SharedState = Arc<Mutex<State>>;
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[napi]
 pub struct NativeServer {
-    state: SharedState,
-    pending: Arc<Pending>,
+    state: Arc<Mutex<State>>,
+    trust_proxy: bool,
+    /// Queues as seen from the JavaScript thread, present after `listen`.
+    desk: RefCell<Option<Desk>>,
+    teardown: RefCell<Option<CleanupEnvHook<Arc<Running>>>>,
 }
 
 impl NativeServer {
@@ -139,37 +189,116 @@ impl NativeServer {
             _ => Err(failure("server cannot be configured after listen()")),
         }
     }
+
+    fn with_desk<T: Default>(&self, act: impl FnOnce(&mut Desk) -> T) -> T {
+        self.desk.borrow_mut().as_mut().map(act).unwrap_or_default()
+    }
+
+    fn remove_teardown_hook(&self, env: &Env) -> Result<()> {
+        match self.teardown.borrow_mut().take() {
+            Some(hook) => env.remove_env_cleanup_hook(hook),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Request ids stay below 2^53, so anything else cannot name a request.
+fn request_id(id: f64) -> u64 {
+    // Saturates: negative values and NaN become 0, which is never used.
+    id as u64
+}
+
+fn setting(option: Option<Either<String, bool>>) -> Setting {
+    match option {
+        None | Some(Either::B(true)) => Setting::Default,
+        Some(Either::B(false)) => Setting::Off,
+        Some(Either::A(value)) => Setting::Value(value),
+    }
+}
+
+fn body_bytes(body: Option<Either<String, BufferSlice<'_>>>) -> Bytes {
+    match body {
+        None => Bytes::new(),
+        Some(Either::A(text)) => Bytes::from(text),
+        Some(Either::B(buffer)) => Bytes::copy_from_slice(&buffer),
+    }
+}
+
+fn millis(value: u64) -> Option<Duration> {
+    (value > 0).then(|| Duration::from_millis(value))
 }
 
 #[napi]
 impl NativeServer {
     #[napi(constructor)]
     pub fn new(options: Option<ServerOptions>) -> Result<Self> {
-        let (body_limit, timeout_ms) =
-            options.map_or((None, None), |o| (o.body_limit, o.handler_timeout_ms));
+        let options = options.unwrap_or_default();
+        let number = |name, value: Option<f64>, default, min, max| {
+            integer(name, value.unwrap_or(default), min, max)
+        };
         // Bounded by what one Buffer can hold on every supported engine.
-        let body_limit = integer(
+        let max_body = f64::from(u32::MAX);
+        let body_limit = number(
             "bodyLimit",
-            body_limit.unwrap_or(DEFAULT_BODY_LIMIT),
+            options.body_limit,
+            DEFAULT_BODY_LIMIT,
             0.0,
-            f64::from(u32::MAX),
+            max_body,
         )?;
-        let timeout_ms = integer(
+        let handler_timeout = number(
             "handlerTimeoutMs",
-            timeout_ms.unwrap_or(DEFAULT_HANDLER_TIMEOUT_MS),
+            options.handler_timeout_ms,
+            DEFAULT_HANDLER_TIMEOUT_MS,
             0.0,
             MAX_SAFE_INTEGER,
         )?;
+        let keep_alive_timeout = number(
+            "keepAliveTimeoutMs",
+            options.keep_alive_timeout_ms,
+            DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+            0.0,
+            MAX_SAFE_INTEGER,
+        )?;
+        let max_connections = number(
+            "maxConnections",
+            options.max_connections,
+            0.0,
+            0.0,
+            f64::from(u32::MAX),
+        )?;
+        let io_threads = number("ioThreads", options.io_threads, 1.0, 1.0, MAX_IO_THREADS)?;
+        let trust_proxy = options.trust_proxy.unwrap_or(false);
+        let router = || Router::new(options.ignore_trailing_slash.unwrap_or(false));
+        let tls = match (&options.tls_cert, &options.tls_key) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => {
+                Some(tls::server_config(cert.as_bytes(), key.as_bytes()).map_err(invalid_arg)?)
+            }
+            _ => return Err(invalid_arg("tls needs both cert and key")),
+        };
         Ok(Self {
             state: Arc::new(Mutex::new(State::Idle(Arc::new(AppConfig {
-                router: Default::default(),
+                router: router(),
+                fallback: None,
                 cors: None,
                 rate_limiter: None,
                 mounts: Vec::new(),
+                compression: None,
+                security: None,
+                socket_router: router(),
+                socket_routes: Vec::new(),
+                tls,
+                patience: Default::default(),
                 body_limit: usize::try_from(body_limit).unwrap_or(usize::MAX),
-                handler_timeout: (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms)),
+                handler_timeout: millis(handler_timeout),
+                keep_alive_timeout: millis(keep_alive_timeout),
+                max_connections: max_connections as usize,
+                io_threads: io_threads as usize,
+                trust_proxy,
             })))),
-            pending: Arc::new(Pending::new()),
+            trust_proxy,
+            desk: RefCell::new(None),
+            teardown: RefCell::new(None),
         })
     }
 
@@ -180,6 +309,14 @@ impl NativeServer {
                 .router
                 .add(&method, &path, handler_id)
                 .map_err(invalid_arg)
+        })
+    }
+
+    #[napi]
+    pub fn set_fallback(&self, handler_id: u32) -> Result<()> {
+        self.configure(|config| {
+            config.fallback = Some(handler_id);
+            Ok(())
         })
     }
 
@@ -218,12 +355,11 @@ impl NativeServer {
     #[napi]
     pub fn rate_limit(&self, options: RateLimitOptions) -> Result<()> {
         let max = integer("max", options.max, 1.0, MAX_SAFE_INTEGER)?;
-        // Capped at a year so window arithmetic on Instant cannot overflow.
-        let window_ms = integer("windowMs", options.window_ms, 1.0, 31_536_000_000.0)?;
+        let window_ms = integer("windowMs", options.window_ms, 1.0, MAX_TIMEOUT_MS)?;
         let limiter = RateLimiter::new(
             max,
             Duration::from_millis(window_ms),
-            options.trust_proxy.unwrap_or(false),
+            options.trust_proxy.unwrap_or(self.trust_proxy),
         );
         self.configure(|config| {
             config.rate_limiter = Some(limiter);
@@ -231,9 +367,77 @@ impl NativeServer {
         })
     }
 
-    /// Resolves with the bound port.
+    #[napi]
+    pub fn use_compression(&self, options: Option<CompressionOptions>) -> Result<()> {
+        let options = options.unwrap_or_default();
+        let defaults = CompressionConfig::default();
+        let threshold = options
+            .threshold
+            .map(|v| integer("threshold", v, 0.0, f64::from(u32::MAX)))
+            .transpose()?;
+        let compression = Compression::new(CompressionConfig {
+            threshold: threshold.map_or(defaults.threshold, |v| v as usize),
+            gzip: options.gzip.unwrap_or(defaults.gzip),
+            brotli: options.brotli.unwrap_or(defaults.brotli),
+        });
+        self.configure(|config| {
+            config.compression = Some(compression);
+            Ok(())
+        })
+    }
+
+    #[napi]
+    pub fn use_security_headers(&self, options: Option<SecurityHeadersOptions>) -> Result<()> {
+        let options = options.unwrap_or_default();
+        let security = SecurityHeaders::new(SecurityHeadersConfig {
+            content_security_policy: setting(options.content_security_policy),
+            hsts: setting(options.hsts),
+            frame_options: setting(options.frame_options),
+            referrer_policy: setting(options.referrer_policy),
+            permissions_policy: setting(options.permissions_policy),
+            cross_origin_opener_policy: setting(options.cross_origin_opener_policy),
+            cross_origin_resource_policy: setting(options.cross_origin_resource_policy),
+            no_sniff: options.no_sniff.unwrap_or(true),
+        })
+        .map_err(invalid_arg)?;
+        self.configure(|config| {
+            config.security = Some(security);
+            Ok(())
+        })
+    }
+
+    #[napi]
+    pub fn add_web_socket(
+        &self,
+        path: String,
+        handler_id: u32,
+        options: WebSocketOptions,
+    ) -> Result<()> {
+        let mut settings = WebSocketConfig {
+            origins: options.origins,
+            ..Default::default()
+        };
+        if let Some(max) = options.max_payload {
+            settings.max_payload = integer("maxPayload", max, 1.0, f64::from(u32::MAX))? as usize;
+        }
+        if let Some(limit) = options.idle_timeout_ms {
+            settings.idle_timeout = millis(integer("idleTimeoutMs", limit, 0.0, MAX_TIMEOUT_MS)?);
+        }
+        let route = WebSocketRoute::new(settings).map_err(invalid_arg)?;
+        self.configure(|config| {
+            let position = config.socket_routes.len() as u32;
+            config
+                .socket_router
+                .add("GET", &path, position)
+                .map_err(|error| invalid_arg(format!("WebSocket: {error}")))?;
+            config.socket_routes.push(SocketRoute { handler_id, route });
+            Ok(())
+        })
+    }
+
+    /// Resolves with the bound port. `drain` is called whenever there are batches to `take`.
     #[napi(
-        ts_args_type = "port: number, host: string, dispatch: (req: NativeRequest) => void",
+        ts_args_type = "port: number, host: string, drain: () => void",
         ts_return_type = "Promise<number>"
     )]
     pub fn listen<'env>(
@@ -241,95 +445,225 @@ impl NativeServer {
         env: &'env Env,
         port: f64,
         host: String,
-        dispatch: Function<'_, NativeRequest, UnknownReturnValue>,
-    ) -> Result<PromiseRaw<'env, u32>> {
+        drain: Function<'_, (), UnknownReturnValue>,
+    ) -> Result<Object<'env>> {
         let port = integer("port", port, 0.0, 65_535.0)? as u16;
         let mut state = lock(&self.state);
         let config = match &*state {
             State::Idle(config) => Arc::clone(config),
-            State::Running { .. } => return Err(failure("server is already listening")),
-            State::Closed { .. } => return Err(failure("server is closed")),
+            State::Running(_) => return Err(failure("server is already listening")),
+            State::Closed => return Err(failure("server is closed")),
         };
-        let tsfn = dispatch.build_threadsafe_function().build()?;
-        let shared = Arc::new(Shared {
-            config: Arc::clone(&config),
-            pending: Arc::clone(&self.pending),
-            dispatch: Box::new(move |request| {
-                tsfn.call(request.into(), ThreadsafeFunctionCallMode::NonBlocking) == Status::Ok
+        let callback: ThreadsafeFunction<(), UnknownReturnValue, (), Status, false> =
+            drain.build_threadsafe_function().build()?;
+        let hub = Arc::new(Hub::new(
+            config.io_threads,
+            config.body_limit,
+            Box::new(move || {
+                callback.call((), ThreadsafeFunctionCallMode::NonBlocking) == Status::Ok
             }),
-            closing: AtomicBool::new(false),
-        });
+        ));
+        let shared = Arc::new(Shared::new(Arc::clone(&config), Arc::clone(&hub)));
+        let (deferred, promise) = env.create_deferred::<u32, PortResolver>()?;
 
         let (shutdown, shutdown_rx) = watch::channel(None);
-        let (done_tx, done) = watch::channel(());
-        *state = State::Running { shutdown, done };
+        let running = Arc::new(Running {
+            shutdown,
+            stopped: Mutex::default(),
+            thread: Mutex::default(),
+        });
+        let shared_state = Arc::clone(&self.state);
+        let bound_hub = Arc::clone(&hub);
+        let address = host.clone();
+        let on_bound = move |result: std::io::Result<u16>, shared: Arc<Shared>| match result {
+            Ok(port) => deferred.resolve(Box::new(move |_| Ok(u32::from(port)))),
+            Err(error) => {
+                // Releases the callback, so a failed listen cannot keep the process alive.
+                bound_hub.release();
+                drop(shared);
+                let mut state = lock(&shared_state);
+                if matches!(*state, State::Running(_)) {
+                    *state = State::Idle(config);
+                }
+                drop(state);
+                deferred.reject(failure(bind_error(&address, port, &error)));
+            }
+        };
+        let finished = Arc::clone(&running);
+        let on_stopped = move || {
+            let mut stopped = lock(&finished.stopped);
+            stopped.done = true;
+            if let Some(waiter) = stopped.waiter.take() {
+                waiter.resolve(|_| Ok(()));
+            }
+        };
+        let thread = server::start(shared, host, port, shutdown_rx, on_bound, on_stopped)
+            .map_err(|error| failure(format!("cannot start the server threads: {error}")))?;
+        *lock(&running.thread) = Some(thread);
+        *state = State::Running(Arc::clone(&running));
         drop(state);
 
-        let state = Arc::clone(&self.state);
-        env.spawn_future(async move {
-            match server::bind(&host, port).await {
-                Ok((listener, port)) => {
-                    tokio::spawn(async move {
-                        server::run(listener, shared, shutdown_rx).await;
-                        drop(done_tx);
-                    });
-                    Ok(u32::from(port))
-                }
-                Err(error) => {
-                    // Releases the threadsafe function, so a failed listen cannot keep the process alive.
-                    drop(shared);
-                    let mut state = lock(&state);
-                    if matches!(*state, State::Running { .. }) {
-                        *state = State::Idle(config);
-                    }
-                    Err(failure(bind_error(&host, port, &error)))
-                }
-            }
-        })
+        *self.desk.borrow_mut() = Some(Desk::new(hub));
+        self.remove_teardown_hook(env)?;
+        let hook = env.add_env_cleanup_hook(running, |running| running.abort())?;
+        *self.teardown.borrow_mut() = Some(hook);
+        Ok(promise)
     }
 
-    /// Answers a dispatched request. Returns false when the client is gone or the handler
-    /// timed out; throws on an invalid status or header, leaving the request pending.
+    /// Writes the next batch's numbers to `meta`, the record count first, and returns its text.
+    /// Without a batch it returns null, and `drain` will be called again for the next one.
+    #[napi(ts_args_type = "meta: Buffer", ts_return_type = "string | null")]
+    pub fn take<'env>(
+        &self,
+        env: &'env Env,
+        mut meta: BufferSlice<'_>,
+    ) -> Result<Option<JsString<'env>>> {
+        let Some(batch) = self.desk.borrow_mut().as_mut().and_then(Desk::take) else {
+            return Ok(None);
+        };
+        let count = (batch.meta.len() / RECORD_WORDS) as u32;
+        let words = std::iter::once(count).chain(batch.meta);
+        for (slot, word) in meta.chunks_exact_mut(4).zip(words) {
+            slot.copy_from_slice(&word.to_ne_bytes());
+        }
+        // Only paths and socket messages can contain other characters.
+        let text = if batch.text.is_ascii() {
+            env.create_string_latin1(batch.text)
+        } else {
+            env.create_string(batch.text)
+        };
+        if text.is_err() {
+            let records = meta[4..]
+                .chunks_exact(4)
+                .take(count as usize * RECORD_WORDS);
+            let words: Vec<u32> = records
+                .filter_map(|word| Some(u32::from_ne_bytes(word.try_into().ok()?)))
+                .collect();
+            self.with_desk(|desk| desk.abandon(&words));
+        }
+        text.map(Some)
+    }
+
+    /// The body of the next record that has one. Call it once for each of them, in order.
+    #[napi(ts_return_type = "Buffer")]
+    pub fn take_body<'env>(&self, env: &'env Env) -> Result<BufferSlice<'env>> {
+        let body = self.with_desk(Desk::take_body).unwrap_or_default();
+        if body.len() <= COPIED_BODY {
+            BufferSlice::copy_from(env, body)
+        } else {
+            BufferSlice::from_data(env, Vec::from(body))
+        }
+    }
+
+    /// Like `take_body`, for the long text messages of sockets.
+    #[napi(ts_return_type = "string")]
+    pub fn take_text<'env>(&self, env: &'env Env) -> Result<JsString<'env>> {
+        let body = self.with_desk(Desk::take_body).unwrap_or_default();
+        let text = std::str::from_utf8(&body).map_err(|error| failure(error.to_string()))?;
+        if text.is_ascii() {
+            env.create_string_latin1(text)
+        } else {
+            env.create_string(text)
+        }
+    }
+
+    /// Call instead of `take` to go on with the drain later.
+    #[napi]
+    pub fn pause_drain(&self) {
+        self.with_desk(Desk::pause);
+    }
+
+    /// Call after `take` returned null and all handlers that could answer at once have done so.
+    #[napi]
+    pub fn end_drain(&self) {
+        self.with_desk(Desk::end_drain);
+    }
+
+    /// Answers a request. `headers` holds `count` strings, alternating names and values, joined
+    /// by NUL. Returns false when the client is gone or the handler timed out; throws on an
+    /// invalid status or header, leaving the request pending.
     #[napi]
     pub fn respond(
         &self,
-        id: i64,
+        id: f64,
         status: f64,
-        headers: Vec<String>,
+        count: u32,
+        headers: String,
         body: Option<Either<String, BufferSlice<'_>>>,
     ) -> Result<bool> {
-        let body = match body {
-            None => Bytes::new(),
-            Some(Either::A(text)) => Bytes::from(text),
-            Some(Either::B(buffer)) => Bytes::copy_from_slice(&buffer),
+        let head = context::response_head(status, count as usize, &headers).map_err(invalid_arg)?;
+        let response = head.map(|()| body_bytes(body));
+        Ok(self.with_desk(|desk| desk.answer(request_id(id), response)))
+    }
+
+    /// Like `respond`, with a body that is written piece by piece.
+    #[napi]
+    pub fn start_stream(&self, id: f64, status: f64, count: u32, headers: String) -> Result<bool> {
+        let head = context::response_head(status, count as usize, &headers).map_err(invalid_arg)?;
+        let length = context::declared_length(&headers);
+        Ok(self.with_desk(|desk| desk.start_stream(request_id(id), head, length)))
+    }
+
+    /// 0: the client is gone, 1: accepted, 2: accepted, but wait for the drained event.
+    #[napi]
+    pub fn write_stream(&self, id: f64, chunk: Either<String, BufferSlice<'_>>) -> u32 {
+        let chunk = body_bytes(Some(chunk));
+        self.with_desk(|desk| match desk.write_stream(request_id(id), chunk) {
+            Write::Closed => 0,
+            Write::Accepted => 1,
+            Write::Full => 2,
+        })
+    }
+
+    #[napi]
+    pub fn end_stream(&self, id: f64, abort: bool) {
+        self.with_desk(|desk| desk.end_stream(request_id(id), abort));
+    }
+
+    /// False when the socket is closed, or was closed now because its peer reads too slowly.
+    #[napi]
+    pub fn socket_send(&self, id: f64, data: Either<String, BufferSlice<'_>>) -> bool {
+        let data = match data {
+            Either::A(text) => SocketData::from(text),
+            Either::B(buffer) => SocketData::from(Bytes::copy_from_slice(&buffer)),
         };
-        let response = context::build_response(status, &headers, body).map_err(invalid_arg)?;
-        Ok(self.pending.complete(id, response))
+        self.with_desk(|desk| desk.send_to_socket(request_id(id), data))
+    }
+
+    /// Closes a socket after its queued messages; throws on an invalid code or a long reason.
+    #[napi]
+    pub fn socket_close(&self, id: f64, code: f64, reason: String) -> Result<()> {
+        let request = CloseRequest::new(code, reason).map_err(invalid_arg)?;
+        self.with_desk(|desk| desk.close_socket(request_id(id), request));
+        Ok(())
     }
 
     /// Stops accepting, waits up to `graceMs` for in-flight requests, then drops the rest.
+    /// Call it once.
     #[napi(ts_return_type = "Promise<void>")]
-    pub fn close<'env>(&self, env: &'env Env, grace_ms: f64) -> Result<PromiseRaw<'env, ()>> {
+    pub fn close<'env>(&self, env: &'env Env, grace_ms: f64) -> Result<Object<'env>> {
         let grace = Duration::from_millis(integer("graceMs", grace_ms, 0.0, MAX_SAFE_INTEGER)?);
-        let mut state = lock(&self.state);
-        let done = match &*state {
-            State::Idle(_) => None,
-            State::Closed { done } => Some(done.clone()),
-            State::Running { shutdown, done } => {
-                shutdown.send_replace(Some(grace));
-                let done = done.clone();
-                *state = State::Closed { done: done.clone() };
-                Some(done)
+        let (deferred, promise) = env.create_deferred::<(), StopResolver>()?;
+        let previous = std::mem::replace(&mut *lock(&self.state), State::Closed);
+        if let State::Running(running) = previous {
+            let mut stopped = lock(&running.stopped);
+            if !stopped.done {
+                stopped.waiter = Some(deferred);
+                drop(stopped);
+                running
+                    .shutdown
+                    .send_replace(Some(Shutdown::Graceful(grace)));
+                return Ok(promise);
             }
-        };
-        drop(state);
-        env.spawn_future(async move {
-            if let Some(mut done) = done {
-                // Nothing is ever sent: the error on sender drop is the signal.
-                while done.changed().await.is_ok() {}
-            }
-            Ok(())
-        })
+        }
+        deferred.resolve(|_| Ok(()));
+        Ok(promise)
+    }
+
+    /// Call after `close` has finished.
+    #[napi]
+    pub fn release(&self, env: &Env) -> Result<()> {
+        self.remove_teardown_hook(env)
     }
 }
 

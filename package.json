@@ -1,7 +1,30 @@
 {
   "name": "guitar-framework",
-  "version": "0.1.0",
-  "description": "Express-inspired web framework for Node.js and Bun with a Rust networking and routing core",
+  "version": "0.2.0",
+  "description": "Express-style web framework for Node.js and Bun with networking, routing and native middleware in Rust",
+  "keywords": [
+    "web",
+    "framework",
+    "http",
+    "server",
+    "router",
+    "middleware",
+    "express",
+    "rust",
+    "napi",
+    "bun",
+    "typescript",
+    "websocket"
+  ],
+  "author": "Jagadeesh Katla",
+  "homepage": "https://github.com/jagadeesh32/guitar-framework#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jagadeesh32/guitar-framework.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jagadeesh32/guitar-framework/issues"
+  },
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -34,7 +57,10 @@
     "test:rust": "cargo test",
     "example": "tsx examples/server.ts",
     "example:bun": "bun examples/server.ts",
-    "bench": "node benchmark/bench.js"
+    "bench": "node benchmark/bench.js",
+    "bench:compare": "node benchmark/bench.js --wrk --targets all --warmup 1 --duration 4",
+    "check:package": "node scripts/check-package.js",
+    "prepublishOnly": "npm run build:ts && npm run check:package"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.13.0",

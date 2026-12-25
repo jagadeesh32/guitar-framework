@@ -26,4 +26,11 @@ function fail(err) {
 // If the harness dies for any reason the IPC channel closes, so no server is left behind.
 process.on('disconnect', () => process.exit(0))
 
+// CPU time of the whole process, native threads included, in microseconds.
+process.on('message', (msg) => {
+  if (msg !== 'cpu') return
+  const { user, system } = process.cpuUsage()
+  process.send({ type: 'cpu', micros: user + system })
+})
+
 module.exports = { HOST, PORT, jsonPayload, userPayload, ready, fail }

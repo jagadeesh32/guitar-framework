@@ -43,6 +43,48 @@ export function rawRequest(port: number, request: string): Promise<string> {
   });
 }
 
+export interface RawResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+/**
+ * Sends one request exactly as given, without the URL normalisation that fetch does.
+ * `target` is the raw request target.
+ */
+export async function raw(
+  port: number,
+  target: string,
+  { method = 'GET', headers = {}, body = '' }: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<RawResponse> {
+  const lines = [`${method} ${target} HTTP/1.1`, 'Host: x', 'Connection: close'];
+  if (body !== '') lines.push(`Content-Length: ${Buffer.byteLength(body)}`);
+  for (const [name, value] of Object.entries(headers)) lines.push(`${name}: ${value}`);
+  const text = await rawRequest(port, `${lines.join('\r\n')}\r\n\r\n${body}`);
+  const end = text.indexOf('\r\n\r\n');
+  const [first = '', ...rest] = text.slice(0, end).split('\r\n');
+  const parsed: Record<string, string> = {};
+  for (const line of rest) {
+    const colon = line.indexOf(':');
+    const name = line.slice(0, colon).toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    parsed[name] = name in parsed ? `${parsed[name]}, ${value}` : value;
+  }
+  return { status: Number(first.split(' ')[1]), headers: parsed, body: text.slice(end + 4) };
+}
+
+/** Waits until `check` returns something truthy, for effects that have no event to wait for. */
+export async function eventually<T>(check: () => T, what = 'condition', timeoutMs = 5_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = check();
+    if (value) return value as NonNullable<T>;
+    if (Date.now() > deadline) throw new Error(`${what} did not happen within ${timeoutMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 export interface Deferred<T = void> {
   promise: Promise<T>;
   resolve: (value: T) => void;

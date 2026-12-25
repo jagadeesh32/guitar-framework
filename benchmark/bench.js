@@ -3,7 +3,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { fork } = require('node:child_process')
+const { fork, spawn, spawnSync } = require('node:child_process')
 const { parseArgs } = require('node:util')
 
 const ROOT = path.join(__dirname, '..')
@@ -11,8 +11,23 @@ const ROOT = path.join(__dirname, '..')
 const TARGETS = {
   node: 'node:http',
   express: 'Express',
-  'guitar-framework': 'Guitar Framework'
+  'guitar-framework': 'Guitar Framework',
+  koa: 'Koa',
+  fastify: 'Fastify',
+  hono: 'Hono',
+  nest: 'NestJS',
+  'hyper-express': 'hyper-express',
+  uws: 'uWebSockets.js',
+  bun: 'Bun.serve (Bun)',
+  elysia: 'Elysia (Bun)',
+  'hono-bun': 'Hono (Bun)',
+  'guitar-framework-bun': 'Guitar Framework (Bun)'
 }
+const DEFAULT_TARGETS = ['node', 'express', 'guitar-framework']
+const BUN_TARGETS = new Set(['bun', 'elysia', 'hono-bun', 'guitar-framework-bun'])
+// Need the packages in benchmark/package.json.
+const EXTRA_TARGETS = new Set(['koa', 'fastify', 'hono', 'nest', 'hyper-express', 'uws', 'elysia', 'hono-bun'])
+const SCRIPTS = { 'guitar-framework-bun': 'guitar-framework' }
 const ROUTES = [
   { name: 'GET /json', path: '/json' },
   { name: 'GET /users/:id?page=', path: '/users/42?page=1' }
@@ -27,7 +42,9 @@ const HELP = `Usage: npm run bench -- [options]
   -c, --connections <n>   open connections (default 100)
   -p, --pipelining <n>    pipelined requests per connection (default 1)
       --workers <n>       autocannon worker threads (default: half the cores, 1 to 4)
-  -t, --targets <list>    comma-separated: ${Object.keys(TARGETS).join(',')} (default all)
+  -t, --targets <list>    comma-separated, or "all" (default ${DEFAULT_TARGETS.join(',')}):
+                          ${Object.keys(TARGETS).join(', ')}
+      --wrk               generate load with wrk (must be installed) instead of autocannon
       --json <file>       also write the results to a JSON file
   -h, --help              show this help
 `
@@ -48,7 +65,8 @@ function parseOptions() {
         connections: { type: 'string', short: 'c', default: '100' },
         pipelining: { type: 'string', short: 'p', default: '1' },
         workers: { type: 'string' },
-        targets: { type: 'string', short: 't', default: Object.keys(TARGETS).join(',') },
+        targets: { type: 'string', short: 't', default: DEFAULT_TARGETS.join(',') },
+        wrk: { type: 'boolean', default: false },
         json: { type: 'string' },
         help: { type: 'boolean', short: 'h', default: false }
       }
@@ -66,6 +84,7 @@ function parseOptions() {
     return n
   }
 
+  if (values.targets === 'all') values.targets = Object.keys(TARGETS).join(',')
   const targets = [...new Set(values.targets.split(',').map((t) => t.trim()).filter(Boolean))]
   const unknown = targets.filter((t) => !Object.hasOwn(TARGETS, t))
   if (unknown.length > 0) throw new UsageError(`unknown target: ${unknown.join(', ')}`)
@@ -82,6 +101,7 @@ function parseOptions() {
     connections: Math.floor(connections / workers) * workers,
     pipelining: integer('pipelining', 1),
     workers,
+    wrk: values.wrk,
     targets,
     json: values.json === undefined ? undefined : path.resolve(values.json)
   }
@@ -102,9 +122,22 @@ function assertBuilt() {
   }
 }
 
+function assertInstalled(options) {
+  const works = (command, args) => spawnSync(command, args, { stdio: 'ignore' }).error === undefined
+  if (options.targets.some((t) => EXTRA_TARGETS.has(t)) && !fs.existsSync(path.join(__dirname, 'node_modules'))) {
+    throw new UsageError('These targets need extra packages. Run `npm install --prefix benchmark` first.')
+  }
+  if (options.targets.some((t) => BUN_TARGETS.has(t)) && !works('bun', ['--version'])) {
+    throw new UsageError('These targets need Bun: https://bun.sh')
+  }
+  if (options.wrk && !works('wrk', ['--version'])) throw new UsageError('--wrk needs wrk to be installed.')
+  if (options.wrk && options.pipelining !== 1) throw new UsageError('--wrk does not support --pipelining.')
+}
+
 function startServer(target) {
   return new Promise((resolve, reject) => {
-    const child = fork(path.join(__dirname, 'servers', `${target}.js`), [], {
+    const child = fork(path.join(__dirname, 'servers', `${SCRIPTS[target] ?? target}.js`), [], {
+      ...(BUN_TARGETS.has(target) && { execPath: 'bun', execArgv: [] }),
       env: { ...process.env, NODE_ENV: 'production', PORT: '0' }
     })
     children.add(child)
@@ -184,7 +217,65 @@ async function verifyTargets(targets) {
   }
 }
 
+const LATENCY_UNITS = { us: 0.001, ms: 1, s: 1000, m: 60_000 }
+
+function wrkNumber(output, pattern) {
+  const match = pattern.exec(output)
+  return match ? Number(match[1]) * (LATENCY_UNITS[match[2]] ?? 1) : 0
+}
+
+/** Runs wrk and reports in the shape of an autocannon result. */
+async function loadWithWrk(url, options, duration) {
+  const args = ['-t', options.workers, '-c', options.connections, '-d', `${duration}s`, '--latency', url]
+  const child = spawn('wrk', args.map(String), { stdio: ['ignore', 'pipe', 'inherit'] })
+  activeRun = { stop: () => child.kill() }
+  let output = ''
+  child.stdout.on('data', (chunk) => (output += chunk))
+  try {
+    const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve))
+    if (code !== 0) throw new Error(`wrk exited with code ${code}`)
+  } finally {
+    activeRun = null
+  }
+  const total = wrkNumber(output, /(\d+) requests in/)
+  const non2xx = wrkNumber(output, /Non-2xx or 3xx responses: (\d+)/)
+  const socket = /Socket errors: connect (\d+), read (\d+), write (\d+), timeout (\d+)/.exec(output)
+  const counts = socket ? socket.slice(1).map(Number) : [0, 0, 0, 0]
+  const rate = wrkNumber(output, /Requests\/sec:\s+([\d.]+)/)
+  const [, size, unit] = /Transfer\/sec:\s+([\d.]+)(\w+)/.exec(output) ?? [null, 0, 'B']
+  const seconds = rate > 0 ? total / rate : duration
+  return {
+    '2xx': total - non2xx,
+    non2xx,
+    errors: counts[0] + counts[1] + counts[2] + counts[3],
+    timeouts: counts[3],
+    duration: seconds,
+    latency: {
+      p50: wrkNumber(output, /50%\s+([\d.]+)(us|ms|s|m)/),
+      p99: wrkNumber(output, /99%\s+([\d.]+)(us|ms|s|m)/),
+      max: wrkNumber(output, /Latency\s+\S+\s+\S+\s+([\d.]+)(us|ms|s|m)/)
+    },
+    throughput: { total: size * { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 }[unit] * seconds }
+  }
+}
+
+function cpuMicros(child) {
+  return new Promise((resolve, reject) => {
+    const settle = (action, value) => {
+      child.off('message', onMessage)
+      child.off('exit', onExit)
+      action(value)
+    }
+    const onMessage = (msg) => msg.type === 'cpu' && settle(resolve, msg.micros)
+    const onExit = () => settle(reject, new Error('server died while being measured'))
+    child.on('message', onMessage)
+    child.on('exit', onExit)
+    child.send('cpu')
+  })
+}
+
 async function load(url, options, duration) {
+  if (options.wrk) return loadWithWrk(url, options, duration)
   const autocannon = require('autocannon')
   activeRun = autocannon({
     url,
@@ -204,7 +295,10 @@ async function measure(target, route, options) {
   return withServer(target, async (base, child) => {
     const url = base + route.path
     if (options.warmup > 0) await load(url, options, options.warmup)
+    const cpuBefore = await cpuMicros(child)
+    const started = process.hrtime.bigint()
     const r = await load(url, options, options.duration)
+    const cpuCores = (await cpuMicros(child) - cpuBefore) / (Number(process.hrtime.bigint() - started) / 1000)
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`${TARGETS[target]} server died during ${route.name}`)
     }
@@ -214,6 +308,7 @@ async function measure(target, route, options) {
       requestsPerSecond: r['2xx'] / r.duration,
       latencyMs: { p50: r.latency.p50, p99: r.latency.p99, max: r.latency.max },
       bytesPerSecond: r.throughput.total / r.duration,
+      cpuCores,
       completed: r['2xx'],
       errors: r.errors,
       timeouts: r.timeouts,
@@ -222,20 +317,22 @@ async function measure(target, route, options) {
   })
 }
 
-function printTable(route, rows) {
+function printTable(route, rows, options) {
   const express = rows.find((r) => r.target === 'express')
   const number = (n, digits = 0) =>
     n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
   const cells = [
-    ['target', 'req/s', 'p50 ms', 'p99 ms', 'MB/s', 'errors', 'non-2xx', 'vs Express'],
+    ['target', 'req/s', 'p50 ms', 'p99 ms', 'MB/s', 'errors', 'non-2xx', 'CPU cores', 'req/s per core', 'vs Express'],
     ...rows.map((r) => [
       TARGETS[r.target],
       number(r.requestsPerSecond),
-      number(r.latencyMs.p50),
-      number(r.latencyMs.p99),
+      number(r.latencyMs.p50, options.wrk ? 2 : 0),
+      number(r.latencyMs.p99, options.wrk ? 2 : 0),
       number(r.bytesPerSecond / 1e6, 1),
       number(r.errors),
       number(r.non2xx),
+      number(r.cpuCores, 1),
+      number(r.requestsPerSecond / r.cpuCores),
       express && express.requestsPerSecond > 0
         ? `${number(r.requestsPerSecond / express.requestsPerSecond, 2)}x`
         : '-'
@@ -272,7 +369,8 @@ async function main() {
     console.log(HELP)
     return
   }
-  if (options.targets.includes('guitar-framework')) assertBuilt()
+  if (options.targets.some((t) => t.startsWith('guitar-framework'))) assertBuilt()
+  assertInstalled(options)
   installCleanup()
 
   const cpu = os.cpus()[0]?.model ?? 'unknown CPU'
@@ -286,7 +384,7 @@ async function main() {
   }
   console.log(
     `Node ${environment.node}, Express ${environment.express}, ${environment.platform}, ${cpu}, ${environment.cores} cores\n` +
-    `${options.connections} connections, pipelining ${options.pipelining}, ${options.workers} load workers, ` +
+    `${options.connections} connections, pipelining ${options.pipelining}, ${options.workers} ${options.wrk ? 'wrk threads' : 'autocannon workers'}, ` +
     `${options.warmup}s warm-up + ${options.duration}s measured per run`
   )
 
@@ -304,7 +402,7 @@ async function main() {
       process.stderr.write(`Running ${route.name} on ${TARGETS[target]}...\n`)
       rows.push(await measure(target, route, options))
     }
-    printTable(route, rows)
+    printTable(route, rows, options)
     results.push(...rows)
   }
 

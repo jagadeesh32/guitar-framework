@@ -14,7 +14,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{HeaderMap, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
-use crate::context::{empty_response, error_response, ResponseBody};
+use crate::context::{empty_response, error_response, BodyKind, ResponseBody};
 use crate::router::percent_decode_strict;
 
 const CHUNK: usize = 64 * 1024;
@@ -96,12 +96,12 @@ impl StaticMount {
         } else if trailing_slash {
             return None;
         }
-        // Checked before opening because opening a FIFO would block.
-        if !fs::metadata(&path).ok()?.is_file() {
+        let (file, metadata) = open(&path)?;
+        // The path could have been changed between the checks and the opening. What was opened
+        // must still be what the path names, without any symlink in it.
+        if fs::canonicalize(&path).ok()? != path || !is_same_file(&metadata, &path) {
             return None;
         }
-        let file = fs::File::open(&path).ok()?;
-        let metadata = file.metadata().ok()?;
         Some(Resolved::File(ResolvedFile {
             file,
             path,
@@ -119,6 +119,38 @@ impl StaticMount {
             .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."));
         (!hidden).then_some(path)
     }
+}
+
+/// Opens a regular file, never a symlink and without waiting for a FIFO's writer.
+fn open(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Windows has no such flags, and opening something special there could block.
+    #[cfg(not(unix))]
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some((file, metadata))
+}
+
+#[cfg(unix)]
+fn is_same_file(opened: &fs::Metadata, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|named| (named.dev(), named.ino()) == (opened.dev(), opened.ino()))
+}
+
+/// The standard library offers no stable way to compare file identities elsewhere.
+#[cfg(not(unix))]
+fn is_same_file(_opened: &fs::Metadata, _path: &Path) -> bool {
+    true
 }
 
 pub fn could_match(mounts: &[StaticMount], path: &str) -> bool {
@@ -224,11 +256,11 @@ pub async fn respond(
         return error_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
     headers.insert(header::CONTENT_TYPE, content_type(&path));
-    let mut response = Response::new(ResponseBody::Right(FileBody {
+    let mut response = Response::new(ResponseBody::new(BodyKind::File(FileBody {
         file,
         remaining: count,
         buffer: Vec::new(),
-    }));
+    })));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
@@ -402,6 +434,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_only_regular_files() {
+        let dir = std::env::temp_dir().join(format!("guitar-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("file"), dir.join("link")).unwrap();
+        // Without O_NONBLOCK this would wait for a writer.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("fifo"))
+            .status();
+        assert!(made.unwrap().success());
+        let (_, opened) = open(&dir.join("file")).unwrap();
+        assert!(is_same_file(&opened, &dir.join("file")));
+        assert!(!is_same_file(&opened, &dir.join("link")));
+        for name in ["link", "fifo", "", "missing"] {
+            assert!(open(&dir.join(name)).is_none(), "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

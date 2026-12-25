@@ -70,7 +70,7 @@ test('client-chosen names cannot reach a prototype', async (t) => {
     polluted: false,
     constructorSeen: false,
     prototypes: [null, null, null],
-    keys: ['__proto__', 'a'],
+    keys: ['a'],
   });
 });
 

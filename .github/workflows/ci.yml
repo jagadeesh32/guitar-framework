@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: darwin-x64, runner: macos-15-intel }
+          # The oldest Ubuntu image, so the binary runs on older glibc versions too.
+          - { platform: linux-x64-gnu, runner: ubuntu-22.04 }
+          - { platform: linux-arm64-gnu, runner: ubuntu-22.04-arm }
+          - { platform: win32-x64-msvc, runner: windows-2022 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+      - run: cargo test --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.platform }}
+          path: guitar-framework.${{ matrix.platform }}.node
+          if-no-files-found: error
+      # The loader and types are the same on every platform, so one copy is enough.
+      - if: matrix.platform == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: loader
+          path: |
+            index.js
+            index.d.ts
+          if-no-files-found: error
+
+  package:
+    needs: [lint, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{binary-*,loader}'
+          merge-multiple: true
+      - run: npm ci
+      - run: npm run build:ts
+      - run: npm run check:package
+      - run: npm pack
+      - name: Install the package in an empty project and serve a request
+        run: |
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE"/guitar-framework-*.tgz
+          node "$GITHUB_WORKSPACE/scripts/smoke.js" "$PWD"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: guitar-framework-*.tgz
+          if-no-files-found: error

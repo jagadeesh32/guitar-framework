@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { GuitarApp } from '../lib/index.js';
 import { rawRequest, start } from './helpers.js';
 
 const post = (url: string, type: string | undefined, body?: RequestInit['body']) =>
@@ -60,16 +61,37 @@ test('parsed values are cached', async (t) => {
   assert.deepEqual(await res.json(), [true, true, true, true, true]);
 });
 
-test('a __proto__ key in a body does not change any prototype', async (t) => {
-  const { url } = await start(t, (app) => {
-    app.post('/p', (req, res) => {
-      res.json({ own: Object.hasOwn(req.body, '__proto__'), polluted: 'polluted' in {} });
+test('JSON bodies that could pollute a prototype are rejected', async (t) => {
+  const configure = (app: GuitarApp) =>
+    void app.post('/p', (req, res) => {
+      const merged = Object.assign({}, req.body);
+      res.json({ polluted: 'polluted' in {}, inherited: 'polluted' in merged, keys: Object.keys(req.body) });
     });
-  });
-  const json = await post(`${url}/p`, 'application/json', '{"__proto__":{"polluted":1}}');
-  assert.deepEqual(await json.json(), { own: true, polluted: false });
+  const { url } = await start(t, configure);
+  const json = (body: string) => post(`${url}/p`, 'application/json', body);
+  for (const body of [
+    '{"__proto__":{"polluted":1}}',
+    '{"\\u005f_proto__":{"polluted":1}}',
+    '{"a":[{"b":{"__proto__":null}}]}',
+    '{"constructor":{"prototype":{"polluted":1}}}',
+    '{"c\\u006fnstructor":{"\\u0070rototype":{"polluted":1}}}',
+    `${'['.repeat(50_000)}{"__proto__":1}${']'.repeat(50_000)}`,
+  ]) {
+    const res = await json(body);
+    assert.equal(res.status, 400, body.slice(0, 60));
+    assert.deepEqual(await res.json(), { error: 'JSON body contains a forbidden key' });
+  }
+  // The words are harmless as values, and `constructor` alone is an ordinary key.
+  const fine = await json('{"text":"__proto__ constructor prototype","constructor":"ACME","u":"\\u00e9"}');
+  assert.equal(fine.status, 200);
+  assert.deepEqual(((await fine.json()) as any).keys, ['text', 'constructor', 'u']);
   const form = await post(`${url}/p`, 'application/x-www-form-urlencoded', '__proto__=1');
-  assert.deepEqual(await form.json(), { own: true, polluted: false });
+  assert.deepEqual(await form.json(), { polluted: false, inherited: false, keys: [] });
+
+  const lenient = await start(t, configure, { protoPoisoning: 'allow' });
+  const allowed = await post(`${lenient.url}/p`, 'application/json', '{"__proto__":{"polluted":1}}');
+  assert.equal(allowed.status, 200);
+  assert.equal(((await allowed.json()) as any).polluted, false);
 });
 
 test('enforces the body limit for sized and chunked bodies', async (t) => {
@@ -120,4 +142,93 @@ test('a megabyte body arrives and returns intact', async (t) => {
   const res = await post(`${url}/big`, 'application/octet-stream', body);
   assert.equal(res.status, 200);
   assert.ok(Buffer.from(await res.arrayBuffer()).equals(body));
+});
+
+test('describes the request', async (t) => {
+  const { url, port } = await start(t, (app) => {
+    app.post('/info/:id', (req, res) => {
+      res.json({
+        secure: req.secure,
+        protocol: req.protocol,
+        hostname: req.hostname,
+        originalUrl: req.originalUrl,
+        agent: [req.get('User-Agent'), req.get('missing') === undefined],
+        is: [req.is('json'), req.is('html', 'application/*'), req.is('+json'), req.is('text/*')],
+      });
+    });
+    app.get('/host', (req, res) => res.json(req.hostname ?? null));
+    app.get('/ip', (req, res) => res.json(req.ip));
+    app.get('/state', (req, res) => {
+      req.state.a = 1;
+      res.json([req.state, Object.getPrototypeOf(req.state), req.state === req.state, req.signal.aborted]);
+    });
+  });
+  const res = await fetch(`${url}/info/7?a=1&b=x%20y&a=2`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/vnd.api+json', 'user-agent': 'tester' },
+    body: '{}',
+  });
+  assert.deepEqual(await res.json(), {
+    secure: false,
+    protocol: 'http',
+    hostname: '127.0.0.1',
+    originalUrl: '/info/7?a=1&a=2&b=x+y',
+    agent: ['tester', true],
+    is: ['json', 'application/*', '+json', false],
+  });
+  for (const [host, expected] of [['example.com:8080', 'example.com'], ['[::1]:3000', '[::1]'], ['plain', 'plain']]) {
+    const raw = await rawRequest(port, `GET /host HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+    assert.ok(raw.endsWith(JSON.stringify(expected)), raw);
+  }
+  assert.deepEqual(await (await fetch(`${url}/state`)).json(), [{ a: 1 }, null, true, false]);
+  assert.equal(await (await fetch(`${url}/ip`)).json(), '127.0.0.1');
+});
+
+test('trustProxy decides who is believed about ip and protocol', async (t) => {
+  for (const trustProxy of [false, true]) {
+    const { url } = await start(t, (app) => app.get('/', (req, res) => res.json([req.ip, req.secure])), { trustProxy });
+    const res = await fetch(url, { headers: { 'x-forwarded-for': '6.6.6.6, 203.0.113.9', 'x-forwarded-proto': 'https' } });
+    assert.deepEqual(await res.json(), trustProxy ? ['203.0.113.9', true] : ['127.0.0.1', false]);
+  }
+});
+
+test('reads multipart and URL-encoded forms', async (t) => {
+  const { url } = await start(t, (app) => {
+    app.post('/form', async (req) => {
+      const form = await req.formData();
+      const file = form.get('file');
+      return { name: form.get('name'), file: file instanceof File ? [file.name, await file.text()] : null };
+    });
+  });
+  const form = new FormData();
+  form.set('name', 'Ada');
+  form.set('file', new File(['content'], 'a.txt'));
+  const multipart = await fetch(`${url}/form`, { method: 'POST', body: form });
+  assert.deepEqual(await multipart.json(), { name: 'Ada', file: ['a.txt', 'content'] });
+  assert.deepEqual(await (await post(`${url}/form`, 'application/x-www-form-urlencoded', 'name=Bo')).json(), {
+    name: 'Bo',
+    file: null,
+  });
+  assert.equal((await post(`${url}/form`, 'application/json', '{}')).status, 415);
+  const broken = await post(`${url}/form`, 'multipart/form-data; boundary=x', 'garbage');
+  assert.equal(broken.status, 400);
+  assert.deepEqual(await broken.json(), { error: 'Malformed form body' });
+});
+
+test('custom body parsers', async (t) => {
+  const { url } = await start(t, (app) => {
+    app
+      .setBodyParser('application/csv', (raw) => raw.toString().split(','))
+      .setBodyParser('+xml', (raw, req) => [req.method, raw.length])
+      .setBodyParser('application/broken', () => {
+        throw new Error('secret parser detail');
+      })
+      .post('/', (req, res) => res.json(req.body));
+  });
+  assert.deepEqual(await (await post(url, 'application/csv', 'a,b')).json(), ['a', 'b']);
+  assert.deepEqual(await (await post(url, 'image/svg+xml; charset=utf-8', '<a/>')).json(), ['POST', 4]);
+  assert.deepEqual(await (await post(url, 'application/json', '[1]')).json(), [1]);
+  const broken = await post(url, 'application/broken', 'x');
+  assert.equal(broken.status, 400);
+  assert.deepEqual(await broken.json(), { error: 'Malformed body' });
 });

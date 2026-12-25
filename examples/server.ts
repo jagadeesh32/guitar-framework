@@ -1,6 +1,8 @@
+// A tour of the framework: native middleware, typed parameters, async handlers, files and errors.
+//   npx tsx examples/server.ts
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createApp, HttpError } from '../lib/index.js';
+import { createApp, HttpError, logger, requestId } from '../lib/index.js';
 
 const users = new Map([
   ['1', { id: '1', name: 'Ada Lovelace' }],
@@ -9,11 +11,12 @@ const users = new Map([
 
 const app = createApp({ bodyLimit: 1024 * 1024, handlerTimeoutMs: 10_000 });
 
-// Handled in Rust: none of these call into JavaScript.
+// Handled in Rust: none of these call into JavaScript. `public` confirms that the middleware below
+// is not expected to run for the static files.
 app
   .useCors({ origin: ['http://localhost:5173', 'http://localhost:3000'], credentials: true, maxAge: 600 })
   .rateLimit({ max: 10_000, windowMs: 60_000 })
-  .serveStatic('/public', path.join(__dirname, 'public'));
+  .serveStatic('/public', path.join(__dirname, 'public'), { public: true });
 
 // Synchronous handler.
 app.get('/', (_req, res) => {
@@ -23,6 +26,9 @@ app.get('/', (_req, res) => {
 app.get('/text', (_req, res) => {
   res.send('plain text');
 });
+
+// Middleware applies to the routes registered after it, so the two routes above skip it.
+app.use(requestId(), logger());
 
 // Path parameters are typed from the route literal; repeated query keys become arrays.
 app.get('/users/:id', (req, res) => {
@@ -55,8 +61,15 @@ app.delete('/users/:id', (req, res) => {
   res.status(204).end();
 });
 
-app.get('/files/*path', (req, res) => {
-  res.json({ path: req.params.path });
+// The path comes from the client; sendFile keeps it inside `root`.
+app.get('/files/*path', (req, res) => res.sendFile(req.params.path, { root: path.join(__dirname, 'public') }));
+
+// Server-sent events: one tick per second until the client leaves.
+app.get('/ticks', (_req, res) => {
+  const events = res.sse();
+  let count = 0;
+  const timer = setInterval(() => void events.send({ event: 'tick', data: { count: ++count } }), 1_000);
+  events.onClose(() => clearInterval(timer));
 });
 
 app.get('/error', async () => {
@@ -70,7 +83,7 @@ app.onError((err, req, res) => {
 });
 
 app
-  .listen(Number(process.env.PORT ?? 3000), ({ port }) => {
+  .listen(Number(process.env.PORT ?? 3000), '127.0.0.1', ({ port }) => {
     console.log(`Guitar Framework is listening on http://localhost:${port} (Ctrl+C to stop)`);
   })
   .catch((err: unknown) => {

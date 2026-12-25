@@ -1,31 +1,119 @@
-//! Conversion between HTTP messages and what crosses the N-API boundary,
-//! and the registry of requests waiting for JavaScript to answer.
+//! Conversion between HTTP messages and what crosses the N-API boundary.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::fmt::Write;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http_body_util::{Either, Full};
+use hyper::body::{Body, Frame, SizeHint};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Response, StatusCode};
-use tokio::sync::oneshot;
 
 use crate::router::decode_query_component;
+use crate::server::{ActiveGuard, StreamGuard};
 use crate::static_files::FileBody;
+use crate::stream::{StreamBody, StreamState};
 
-pub type ResponseBody = Either<Full<Bytes>, FileBody>;
+pub enum BodyKind {
+    Full(Bytes),
+    File(FileBody),
+    Stream(StreamBody),
+}
+
+/// The body of every response. While it exists, its connection counts as busy.
+pub struct ResponseBody {
+    pub kind: BodyKind,
+    /// Only for HTTP/2.
+    watch: Option<StreamGuard>,
+    _active: Option<ActiveGuard>,
+}
+
+/// HTTP/2 bodies are handed over in pieces, so that what a client does not take stays here,
+/// where its lack of progress is noticed.
+const HTTP2_CHUNK: usize = 64 * 1024;
+
+impl ResponseBody {
+    pub fn new(kind: BodyKind) -> Self {
+        Self {
+            kind,
+            watch: None,
+            _active: None,
+        }
+    }
+
+    pub fn watch(&mut self, watch: StreamGuard) {
+        self.watch = Some(watch);
+    }
+
+    pub fn stream_state(&self) -> Option<Arc<StreamState>> {
+        match &self.kind {
+            BodyKind::Stream(stream) => Some(stream.state()),
+            BodyKind::Full(_) | BodyKind::File(_) => None,
+        }
+    }
+
+    pub fn hold(&mut self, guard: ActiveGuard) {
+        self._active = Some(guard);
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let this = self.get_mut();
+        let result = match &mut this.kind {
+            BodyKind::Full(data) if data.is_empty() => Poll::Ready(None),
+            BodyKind::Full(data) => {
+                let piece = if this.watch.is_some() && data.len() > HTTP2_CHUNK {
+                    data.split_to(HTTP2_CHUNK)
+                } else {
+                    std::mem::take(data)
+                };
+                Poll::Ready(Some(Ok(Frame::data(piece))))
+            }
+            BodyKind::File(file) => Pin::new(file).poll_frame(cx),
+            BodyKind::Stream(stream) => Pin::new(stream).poll_frame(cx),
+        };
+        if let Some(watch) = &this.watch {
+            watch.polled(result.is_pending());
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.kind {
+            BodyKind::Full(data) => data.is_empty(),
+            BodyKind::File(file) => file.is_end_stream(),
+            BodyKind::Stream(stream) => stream.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.kind {
+            BodyKind::Full(data) => SizeHint::with_exact(data.len() as u64),
+            BodyKind::File(file) => file.size_hint(),
+            BodyKind::Stream(stream) => stream.size_hint(),
+        }
+    }
+}
 
 pub fn full_response(response: Response<Bytes>) -> Response<ResponseBody> {
-    response.map(|body| ResponseBody::Left(Full::new(body)))
+    response.map(|body| ResponseBody::new(BodyKind::Full(body)))
 }
 
 pub fn empty_response(status: StatusCode) -> Response<ResponseBody> {
-    let mut response = Response::new(ResponseBody::Left(Full::default()));
+    let mut response = full_response(Response::new(Bytes::new()));
     *response.status_mut() = status;
     response
 }
@@ -45,44 +133,81 @@ pub fn error_response(status: StatusCode) -> Response<ResponseBody> {
     full_response(response)
 }
 
+/// Writes a JSON string in pure ASCII.
 fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    push_json_text(out, value);
+    out.push('"');
+}
+
+fn push_json_text(out: &mut String, value: &str) {
     // Ordinary tokens dominate headers and params, so the escaper is skipped for them.
-    if value.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
-        out.push('"');
+    if value
+        .bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+    {
         out.push_str(value);
-        out.push('"');
     } else {
-        out.push_str(&serde_json::Value::from(value).to_string());
+        value.chars().for_each(|c| push_json_char(out, c));
     }
 }
 
-fn push_json_key(out: &mut String, key: &str) {
-    out.push(if out.is_empty() { '{' } else { ',' });
+fn push_json_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        ' '..='~' => out.push(c),
+        _ => {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                // Writing to a String cannot fail.
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+}
+
+fn push_json_key(out: &mut String, first: &mut bool, key: &str) {
+    out.push(if *first { '{' } else { ',' });
+    *first = false;
     push_json_string(out, key);
     out.push(':');
 }
 
-pub fn params_json(params: &[(&str, Cow<'_, str>)]) -> Option<String> {
-    if params.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
+/// Decoded path parameters in pattern order.
+pub type Params<'r, 'p> = Vec<(&'r str, Cow<'p, str>)>;
+
+/// Appends a JSON object, or nothing when there are no parameters.
+pub fn write_params(out: &mut String, params: &Params<'_, '_>) {
+    let mut first = true;
     for (name, value) in params {
-        push_json_key(&mut out, name);
-        push_json_string(&mut out, value);
+        push_json_key(out, &mut first, name);
+        push_json_string(out, value);
     }
-    out.push('}');
-    Some(out)
+    if !first {
+        out.push('}');
+    }
 }
 
-/// Repeated keys become arrays; first-seen key order is kept.
-pub fn query_json(query: &str) -> Option<String> {
+/// Appends a JSON object, or nothing for an empty query. Repeated keys become arrays; first-seen
+/// key order is kept.
+pub fn write_query(out: &mut String, query: &str) {
+    let mut pairs = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .map(|(key, value)| (decode_query_component(key), decode_query_component(value)));
+    let Some(head) = pairs.next() else { return };
+    let mut first = true;
+    let Some(second) = pairs.next() else {
+        push_json_key(out, &mut first, &head.0);
+        push_json_string(out, &head.1);
+        out.push('}');
+        return;
+    };
+
     let mut groups: Vec<(Cow<'_, str>, Vec<Cow<'_, str>>)> = Vec::new();
     let mut index: HashMap<Cow<'_, str>, usize> = HashMap::new();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode_query_component(key);
-        let value = decode_query_component(value);
+    for (key, value) in [head, second].into_iter().chain(pairs) {
         match index.get(&key) {
             Some(&at) => groups[at].1.push(value),
             None => {
@@ -91,62 +216,63 @@ pub fn query_json(query: &str) -> Option<String> {
             }
         }
     }
-    if groups.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(query.len() + 16);
     for (key, values) in &groups {
-        push_json_key(&mut out, key);
+        push_json_key(out, &mut first, key);
         if let [value] = values.as_slice() {
-            push_json_string(&mut out, value);
+            push_json_string(out, value);
             continue;
         }
         for (i, value) in values.iter().enumerate() {
             out.push(if i == 0 { '[' } else { ',' });
-            push_json_string(&mut out, value);
+            push_json_string(out, value);
         }
         out.push(']');
     }
     out.push('}');
-    Some(out)
 }
 
 /// Header bytes are read as Latin-1, as Node does.
-fn header_text(value: &HeaderValue) -> Cow<'_, str> {
+fn push_header_text(out: &mut String, value: &HeaderValue) {
     match value.to_str() {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(value.as_bytes().iter().copied().map(char::from).collect()),
+        Ok(text) => push_json_text(out, text),
+        Err(_) => {
+            for &byte in value.as_bytes() {
+                push_json_char(out, char::from(byte));
+            }
+        }
     }
 }
 
-pub fn headers_json(parts: &Parts) -> String {
-    let headers = &parts.headers;
-    let mut out = String::with_capacity(256);
+/// Appends a JSON object with lowercase names; repeated headers are joined.
+pub fn write_headers(out: &mut String, parts: &Parts) {
+    let mut first = true;
     // HTTP/2 carries the host in `:authority`, which handlers expect as `host`.
-    if !headers.contains_key(header::HOST) {
-        if let Some(authority) = parts.uri.authority() {
-            push_json_key(&mut out, "host");
-            push_json_string(&mut out, authority.as_str());
+    if let Some(authority) = parts.uri.authority() {
+        if !parts.headers.contains_key(header::HOST) {
+            push_json_key(out, &mut first, "host");
+            push_json_string(out, authority.as_str());
         }
     }
-    for name in headers.keys() {
-        push_json_key(&mut out, name.as_str());
-        let mut values = headers.get_all(name).iter();
-        let Some(first) = values.next() else { continue };
-        let mut text = header_text(first);
-        let separator = if name == header::COOKIE { "; " } else { ", " };
-        for value in values {
-            let joined = text.to_mut();
-            joined.push_str(separator);
-            joined.push_str(&header_text(value));
+    // The map yields all values of a name one after the other.
+    let mut previous: Option<&HeaderName> = None;
+    for (name, value) in &parts.headers {
+        if previous == Some(name) {
+            let separator = if *name == header::COOKIE { "; " } else { ", " };
+            out.push_str(separator);
+        } else {
+            if previous.is_some() {
+                out.push('"');
+            }
+            push_json_key(out, &mut first, name.as_str());
+            out.push('"');
+            previous = Some(name);
         }
-        push_json_string(&mut out, &text);
+        push_header_text(out, value);
     }
-    if out.is_empty() {
-        out.push('{');
+    if previous.is_some() {
+        out.push('"');
     }
-    out.push('}');
-    out
+    out.push_str(if first { "{}" } else { "}" });
 }
 
 const MAX_RESPONSE_HEADERS: usize = 1024;
@@ -176,144 +302,52 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_bytes(&latin1).map_err(|_| invalid())
 }
 
-/// Validates a handler's status and flat `[name, value, ...]` headers.
-pub fn build_response(
-    status: f64,
-    headers: &[String],
-    body: Bytes,
-) -> Result<Response<Bytes>, String> {
+/// Validates a handler's status and headers. `headers` holds `count` strings, alternating names
+/// and values, joined by NUL. A NUL inside of one makes the count wrong and is refused.
+pub fn response_head(status: f64, count: usize, headers: &str) -> Result<Response<()>, String> {
     // 1xx is excluded: interim responses are not final and would stall the client.
     let status = Some(status)
         .filter(|s| s.fract() == 0.0 && (200.0..=999.0).contains(s))
         .and_then(|s| StatusCode::from_u16(s as u16).ok())
         .ok_or_else(|| format!("Invalid status code: {status}"))?;
-    if !headers.len().is_multiple_of(2) {
+    if !count.is_multiple_of(2) {
         return Err("headers must be a flat list of name/value pairs".into());
     }
-    if headers.len() / 2 > MAX_RESPONSE_HEADERS {
+    if count / 2 > MAX_RESPONSE_HEADERS {
         return Err(format!("more than {MAX_RESPONSE_HEADERS} response headers"));
     }
-    let mut map = HeaderMap::with_capacity(headers.len() / 2 + 4);
-    for pair in headers.chunks_exact(2) {
-        let name = HeaderName::from_bytes(pair[0].as_bytes())
-            .map_err(|_| format!("Invalid header name [{:?}]", pair[0]))?;
-        let value = header_value(&pair[0], &pair[1])?;
-        if !is_framing_header(&name) {
-            map.append(name, value);
+    // Checked first: a NUL inside of a string would shift names and values.
+    if headers.bytes().filter(|&b| b == 0).count() != count.saturating_sub(1) {
+        return Err("Invalid character in header content".into());
+    }
+    let mut map = HeaderMap::with_capacity(count / 2 + 4);
+    let mut strings = headers.split('\0').take(count);
+    while let (Some(name), Some(value)) = (strings.next(), strings.next()) {
+        let parsed = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("Invalid header name [{name:?}]"))?;
+        let value = header_value(name, value)?;
+        if !is_framing_header(&parsed) {
+            map.append(parsed, value);
         }
     }
-    let mut response = Response::new(body);
+    let mut response = Response::new(());
     *response.status_mut() = status;
     *response.headers_mut() = map;
     Ok(response)
 }
 
-/// Request ids are sequential, so spreading their bits is all the hashing needed.
-#[derive(Default)]
-struct IdHasher(u64);
-
-impl Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(self.0 ^ u64::from(byte));
+/// The Content-Length a handler declared for a streamed body, which cannot be measured.
+pub fn declared_length(headers: &str) -> Option<u64> {
+    let mut strings = headers.split('\0');
+    while let (Some(name), Some(value)) = (strings.next(), strings.next()) {
+        if name.eq_ignore_ascii_case("content-length")
+            && !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit())
+        {
+            return value.parse().ok();
         }
     }
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(32);
-    }
-}
-
-type Shard = Mutex<HashMap<u64, oneshot::Sender<Response<Bytes>>, BuildHasherDefault<IdHasher>>>;
-
-const PENDING_SHARDS: usize = 32;
-/// `Number.MAX_SAFE_INTEGER`
-const ID_MASK: u64 = (1 << 53) - 1;
-
-/// Requests handed to JavaScript and not answered yet.
-pub struct Pending {
-    next_id: AtomicU64,
-    shards: Vec<Shard>,
-}
-
-impl Pending {
-    pub fn new() -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            shards: (0..PENDING_SHARDS).map(|_| Shard::default()).collect(),
-        }
-    }
-
-    fn shard(
-        &self,
-        id: u64,
-    ) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Response<Bytes>>, BuildHasherDefault<IdHasher>>>
-    {
-        self.shards[id as usize % PENDING_SHARDS]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn register(self: &Arc<Self>) -> PendingRequest {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) & ID_MASK;
-        let (sender, receiver) = oneshot::channel();
-        self.shard(id).insert(id, sender);
-        PendingRequest {
-            id,
-            registry: Arc::clone(self),
-            receiver,
-            settled: false,
-        }
-    }
-
-    /// Returns false when the request is no longer waiting.
-    pub fn complete(&self, id: i64, response: Response<Bytes>) -> bool {
-        let Ok(id) = u64::try_from(id) else {
-            return false;
-        };
-        let sender = self.shard(id).remove(&id);
-        sender.is_some_and(|sender| sender.send(response).is_ok())
-    }
-
-    /// Drops every waiting request, which wakes each one with `None`.
-    pub fn abandon_all(&self) {
-        for shard in &self.shards {
-            shard.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
-    }
-}
-
-/// Owns one registry entry; dropping it (disconnect, timeout) removes the entry.
-pub struct PendingRequest {
-    pub id: u64,
-    registry: Arc<Pending>,
-    receiver: oneshot::Receiver<Response<Bytes>>,
-    settled: bool,
-}
-
-impl PendingRequest {
-    /// `None` when the server gave up on the request.
-    pub async fn wait(&mut self) -> Option<Response<Bytes>> {
-        let result = (&mut self.receiver).await;
-        self.settled = true;
-        result.ok()
-    }
-}
-
-impl Drop for PendingRequest {
-    fn drop(&mut self) {
-        // Once settled the sender has already left the registry.
-        if !self.settled {
-            drop(self.registry.shard(self.id).remove(&self.id));
-        }
-    }
+    None
 }
 
 #[cfg(test)]
@@ -321,23 +355,27 @@ mod tests {
     use super::*;
     use hyper::Request;
 
-    fn list(values: &[&str]) -> Vec<String> {
-        values.iter().map(|v| v.to_string()).collect()
+    fn written(write: impl FnOnce(&mut String)) -> String {
+        let mut out = String::from("before");
+        write(&mut out);
+        out.split_off("before".len())
     }
 
     #[test]
     fn query_parsing() {
         for (query, expected) in [
-            ("", None),
-            ("&&", None),
-            ("page=1", Some(r#"{"page":"1"}"#)),
-            ("a=1&b=2&a=3", Some(r#"{"a":["1","3"],"b":"2"}"#)),
-            ("q=a+b%26c&flag", Some(r#"{"q":"a b&c","flag":""}"#)),
-            ("a=b=c", Some(r#"{"a":"b=c"}"#)),
-            ("%22=%5C%0A", Some(r#"{"\"":"\\\n"}"#)),
-            ("x=100%", Some(r#"{"x":"100%"}"#)),
+            ("", ""),
+            ("&&", ""),
+            ("page=1", r#"{"page":"1"}"#),
+            ("&page=1&", r#"{"page":"1"}"#),
+            ("k=%C3%A9%F0%9F%98%80", r#"{"k":"\u00e9\ud83d\ude00"}"#),
+            ("a=1&b=2&a=3", r#"{"a":["1","3"],"b":"2"}"#),
+            ("q=a+b%26c&flag", r#"{"q":"a b&c","flag":""}"#),
+            ("a=b=c", r#"{"a":"b=c"}"#),
+            ("%22=%5C%0A", r#"{"\"":"\\\u000a"}"#),
+            ("x=100%", r#"{"x":"100%"}"#),
         ] {
-            assert_eq!(query_json(query).as_deref(), expected, "{query}");
+            assert_eq!(written(|out| write_query(out, query)), expected, "{query}");
         }
     }
 
@@ -353,7 +391,9 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        let json: serde_json::Value = serde_json::from_str(&headers_json(&parts)).unwrap();
+        let text = written(|out| write_headers(out, &parts));
+        assert!(text.is_ascii());
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -364,7 +404,7 @@ mod tests {
 
     #[test]
     fn response_validation() {
-        let build = |status, headers: &[&str]| build_response(status, &list(headers), Bytes::new());
+        let build = |status, list: &[&str]| response_head(status, list.len(), &list.join("\0"));
         for status in [0.0, 101.0, 199.0, 200.5, 1000.0, -1.0, f64::NAN] {
             assert!(build(status, &[]).is_err(), "{status}");
         }
@@ -374,6 +414,9 @@ mod tests {
             &["", "v"],
             &["x", "a\r\nb: c"],
             &["x", "\u{4e2d}"],
+            &["x", "a\0b"],
+            &["x", "a\0b\0c"],
+            &["x\0y", "b"],
         ] {
             assert!(build(200.0, headers).is_err(), "{headers:?}");
         }
@@ -402,19 +445,16 @@ mod tests {
     }
 
     #[test]
-    fn pending_entries_do_not_leak() {
-        let pending = Arc::new(Pending::new());
-        let request = pending.register();
-        let id = request.id as i64;
-        assert_eq!(pending.len(), 1);
-        drop(request);
-        assert_eq!(pending.len(), 0);
-        assert!(!pending.complete(id, Response::new(Bytes::new())));
-        assert!(!pending.complete(-1, Response::new(Bytes::new())));
-
-        let request = pending.register();
-        assert!(pending.complete(request.id as i64, Response::new(Bytes::new())));
-        assert!(!pending.complete(request.id as i64, Response::new(Bytes::new())));
-        assert_eq!(pending.len(), 0);
+    fn declared_lengths() {
+        assert_eq!(declared_length("a\0b\0Content-Length\x0042"), Some(42));
+        for headers in [
+            "",
+            "content-length",
+            "content-length\0",
+            "content-length\0-1",
+            "x\x001",
+        ] {
+            assert_eq!(declared_length(headers), None, "{headers:?}");
+        }
     }
 }
