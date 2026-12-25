@@ -146,37 +146,45 @@ test('a client that disconnects leaves the server working', async (t) => {
   assert.equal(await (await fetch(url)).text(), 'ok');
 });
 
+// Windows cannot send signals: kill() always ends the process at once. There the child is told to
+// emit the signal event itself, which runs the same shutdown code.
+const EMULATE_SIGNALS = process.platform === 'win32';
+
 async function startChild(t: TestContext, holdMs: number) {
   const child = spawn(
     process.execPath,
     ['--import', 'tsx', path.join(__dirname, 'fixtures', 'child.ts'), String(holdMs)],
-    { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'inherit'] },
+    { cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'inherit', ...(EMULATE_SIGNALS ? (['ipc'] as const) : [])] },
   );
   t.after(() => child.kill('SIGKILL'));
   const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>;
-  const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const signal = (name: 'SIGTERM' | 'SIGINT') => {
+    if (EMULATE_SIGNALS) child.send(name);
+    else child.kill(name);
+  };
+  const lines = readline.createInterface({ input: child.stdout! })[Symbol.asyncIterator]();
   const nextLine = async () => String((await lines.next()).value);
-  return { child, exited, nextLine, url: `http://127.0.0.1:${await nextLine()}` };
+  return { signal, exited, nextLine, url: `http://127.0.0.1:${await nextLine()}` };
 }
 
-for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-  test(`${signal} drains and exits with 0`, { timeout: 30_000 }, async (t) => {
-    const { child, exited, nextLine, url } = await startChild(t, 200);
+for (const name of ['SIGTERM', 'SIGINT'] as const) {
+  test(`${name} drains and exits with 0`, { timeout: 30_000 }, async (t) => {
+    const { signal, exited, nextLine, url } = await startChild(t, 200);
     const response = fetch(`${url}/hold`);
     assert.equal(await nextLine(), 'request');
-    child.kill(signal);
+    signal(name);
     assert.equal(await (await response).text(), 'drained');
     assert.deepEqual(await exited, [0, null]);
   });
 }
 
 test('a second signal forces exit code 1', { timeout: 30_000 }, async (t) => {
-  const { child, exited, nextLine, url } = await startChild(t, 0);
+  const { signal, exited, nextLine, url } = await startChild(t, 0);
   const response = fetch(`${url}/hold`).catch(() => undefined);
   assert.equal(await nextLine(), 'request');
-  child.kill('SIGTERM');
+  signal('SIGTERM');
   // Two pending signals of one kind may be merged, so use the other one.
-  child.kill('SIGINT');
+  signal('SIGINT');
   assert.deepEqual(await exited, [1, null]);
   await response;
 });

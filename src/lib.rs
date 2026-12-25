@@ -523,8 +523,8 @@ impl NativeServer {
         };
         let count = (batch.meta.len() / RECORD_WORDS) as u32;
         let words = std::iter::once(count).chain(batch.meta);
-        for (slot, word) in meta.chunks_exact_mut(4).zip(words) {
-            slot.copy_from_slice(&word.to_ne_bytes());
+        for (slot, word) in meta.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *slot = word.to_ne_bytes();
         }
         // Only paths and socket messages can contain other characters.
         let text = if batch.text.is_ascii() {
@@ -533,11 +533,12 @@ impl NativeServer {
             env.create_string(batch.text)
         };
         if text.is_err() {
-            let records = meta[4..]
-                .chunks_exact(4)
-                .take(count as usize * RECORD_WORDS);
-            let words: Vec<u32> = records
-                .filter_map(|word| Some(u32::from_ne_bytes(word.try_into().ok()?)))
+            let words: Vec<u32> = meta[4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(count as usize * RECORD_WORDS)
+                .map(|word| u32::from_ne_bytes(*word))
                 .collect();
             self.with_desk(|desk| desk.abandon(&words));
         }

@@ -227,7 +227,7 @@ impl Batch {
         }
         let mut replies = std::mem::take(&mut self.replies).into_iter();
         let mut bodies = std::mem::take(&mut self.bodies).into_iter();
-        for record in self.meta.chunks_exact_mut(RECORD_WORDS) {
+        for record in self.meta.as_chunks_mut::<RECORD_WORDS>().0 {
             let body = (record[0] & FLAG_BODY != 0)
                 .then(|| bodies.next())
                 .flatten();
@@ -667,7 +667,7 @@ impl Desk {
     /// Gives up on a batch that JavaScript could not read. Its requests get a 503 and its
     /// sockets are closed.
     pub fn abandon(&mut self, meta: &[u32]) {
-        for record in meta.chunks_exact(RECORD_WORDS) {
+        for record in meta.as_chunks::<RECORD_WORDS>().0 {
             let id = u64::from(record[2]) | u64::from(record[3]) << 32;
             match record[0] & KIND_MASK {
                 KIND_REQUEST => drop(self.waiting.remove(&id)),

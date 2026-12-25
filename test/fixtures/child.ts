@@ -13,4 +13,8 @@ app.get('/close', (_req, res) => {
   void app.close();
 });
 
+// Used on Windows, where the parent cannot send a signal.
+process.on('message', (signal: NodeJS.Signals) => process.emit(signal));
+process.channel?.unref();
+
 void app.listen(0, '127.0.0.1', ({ port }) => console.log(port));
